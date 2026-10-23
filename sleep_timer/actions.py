@@ -16,6 +16,7 @@ Windows quirks handled here (see README "Windows edge cases"):
 from __future__ import annotations
 
 import ctypes
+import os
 import shutil
 import subprocess
 import winreg
@@ -61,9 +62,16 @@ def action_label(key: str) -> str:
 
 
 def shutdown_exe() -> str | None:
-    """Absolute path to shutdown.exe, or None if not on PATH."""
-    found = shutil.which("shutdown")
-    return found
+    """Absolute path to Windows' own shutdown.exe.
+
+    Never trust PATH or the working directory: a stray shutdown.exe next to
+    the app would otherwise run as us.
+    """
+    system_root = os.environ.get("SystemRoot") or r"C:\Windows"
+    trusted = os.path.join(system_root, "System32", "shutdown.exe")
+    if os.path.isfile(trusted):
+        return trusted
+    return shutil.which("shutdown")
 
 
 # -- capability checks ----------------------------------------------------
@@ -148,7 +156,7 @@ def preflight_check(action_key: str) -> tuple[bool, str]:
             "powercfg /hibernate on"
         )
     if action_key in ("shutdown", "restart") and shutdown_exe() is None:
-        return False, "Could not find shutdown.exe on PATH. Windows may be damaged."
+        return False, "Could not find shutdown.exe on this PC. Windows may be damaged."
     if action_key == "sleep" and _is_modern_standby_only():
         return True, (
             "This PC uses Modern Standby (S0): Sleep may behave like a light "
@@ -183,11 +191,12 @@ def _is_modern_standby_only() -> bool:
 
 def abort_pending_shutdown() -> bool:
     """Abort a pending shutdown/restart. Idempotent: True when none pending."""
-    if shutdown_exe() is None:
+    exe = shutdown_exe()
+    if exe is None:
         return False
     try:
         result = subprocess.run(
-            ["shutdown", "/a"],
+            [exe, "/a"],
             capture_output=True,
             text=True,
             creationflags=_no_window(),
@@ -245,11 +254,12 @@ def _restart(force: bool) -> tuple[bool, str]:
 
 
 def _run_shutdown(args: list[str]) -> tuple[bool, str]:
-    if shutdown_exe() is None:
-        return False, "Could not find shutdown.exe on PATH."
+    exe = shutdown_exe()
+    if exe is None:
+        return False, "Could not find shutdown.exe on this PC."
     try:
         result = subprocess.run(
-            ["shutdown", *args],
+            [exe, *args],
             capture_output=True,
             text=True,
             creationflags=_no_window(),
@@ -310,10 +320,11 @@ def _hibernate(_force: bool = False) -> tuple[bool, str]:
             "Hibernate is not available on this PC.\n\n"
             "Enable it with (as Administrator): powercfg /hibernate on"
         )
-    if shutdown_exe() is not None:
+    exe = shutdown_exe()
+    if exe is not None:
         try:
             result = subprocess.run(
-                ["shutdown", "/h"],
+                [exe, "/h"],
                 capture_output=True,
                 text=True,
                 creationflags=_no_window(),

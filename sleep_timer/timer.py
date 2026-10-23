@@ -111,15 +111,20 @@ class TimerEngine:
         minute: int,
         action_key: str,
         *,
+        target: datetime | None = None,
         warn_seconds: int = 60,
         local_grace_seconds: int = 0,
     ) -> None:
         if not (0 <= hour <= 23 and 0 <= minute <= 59):
             raise ValueError("Hour must be 0-23 and minute 0-59")
-        seconds = seconds_until(hour, minute)
+        # Callers pass the target they showed in the confirm dialog so the
+        # deadline cannot roll forward while the user is reading it.
+        if target is None:
+            target = next_occurrence(hour, minute)
+        seconds = (target - datetime.now()).total_seconds()
         if seconds <= 0:
-            raise ValueError("Target time must be in the future")
-        self._begin(float(seconds), action_key, "schedule", warn_seconds, local_grace_seconds)
+            raise ValueError("That time has already passed")
+        self._begin(seconds, action_key, "schedule", warn_seconds, local_grace_seconds)
 
     def _begin(
         self,
@@ -163,6 +168,7 @@ class TimerEngine:
             left = self._mono_left()
             self._paused_remaining = max(0.0, left)
             self.remaining_seconds = int(math.ceil(self._paused_remaining))
+            self.ends_at = None  # no deadline while frozen; resume recomputes
             self.state = TimerState.PAUSED
             self._emit_tick()
             return True
@@ -279,20 +285,24 @@ class TimerEngine:
         )
 
 
-def seconds_until(hour: int, minute: int, *, now: datetime | None = None) -> int:
-    """Seconds until the next occurrence of HH:MM (today or tomorrow).
-
-    Second precision: a target matching the current minute but whose
-    :00 second already passed rolls to tomorrow — callers wanting
-    "at least N seconds away" should check the result.
-    """
+def next_occurrence(hour: int, minute: int, *, now: datetime | None = None) -> datetime:
+    """Next wall-clock date at HH:MM:00 (today, or tomorrow once passed)."""
     now = now or datetime.now()
     if not (0 <= hour <= 23 and 0 <= minute <= 59):
         raise ValueError("Hour must be 0-23 and minute 0-59")
     target = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
     if target <= now:
         target += timedelta(days=1)
-    return max(0, int((target - now).total_seconds()))
+    return target
+
+
+def seconds_until(hour: int, minute: int, *, now: datetime | None = None) -> int:
+    """Whole seconds until the next occurrence of HH:MM (always >= 1)."""
+    now = now or datetime.now()
+    target = next_occurrence(hour, minute, now=now)
+    # ceil: never report 0 while the target is still ahead (which used to
+    # make start_schedule reject a time the user had just confirmed).
+    return max(1, int(math.ceil((target - now).total_seconds())))
 
 
 def format_hms(seconds: int) -> str:

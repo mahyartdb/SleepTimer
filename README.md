@@ -2,7 +2,7 @@
 
 Set a countdown or a clock time, then go to sleep. Sleep Timer shuts down, restarts, sleeps, hibernates, or locks your Windows PC when time is up.
 
-**Version:** 1.1.0
+**Version:** 1.3.0
 **OS:** Windows 10 or 11
 
 ## Safety
@@ -56,12 +56,13 @@ python -m PyInstaller --noconfirm SleepTimer.spec
 
 - Countdown with hour/minute/**second** fields and quick presets
 - Clock-time mode (next occurrence of HH:MM today or tomorrow) + quick chips (+1h, +2h, 23:00, 07:00)
-- Actions: shut down, restart, sleep, hibernate, lock screen — as cards with plain-English hints
-- Live countdown, ends-at time, progress bar, status pill (Ready / Running / Warning / Final warning / Paused)
+- Actions: shut down, restart, sleep, hibernate, lock screen
+- Live countdown, ends-at time ("tomorrow" or a weekday when it is not today), progress bar, status line (Ready / Running / Warning / Final warning / Paused)
+- Window title mirrors the countdown and shows `Paused` (also useful when the window is in the background)
+- Pause / resume and **+5 min** extend while running; Space also pauses/resumes
 - Warn coloring + beeps in the last minute (mutable PCs still get a visual flash + `root.bell()`)
 - Final grace before sleep/hibernate/lock; OS abort window for shut down/restart
-- Pause / resume and **+5 min** extend while running
-- Cancel / Esc, including `shutdown /a`
+- Presets, action cards, mode buttons, and time fields disable while a timer runs, so nothing looks clickable that would be ignored
 - System tray (close to tray, start minimized, tray Cancel/Quit, Cancel disabled while idle)
 - Always-on-top, start-minimized, and close-to-tray preferences
 - **Keep PC awake while waiting** (holds `ES_SYSTEM_REQUIRED` so idle sleep doesn't eat your timer; screen may still turn off)
@@ -71,9 +72,15 @@ python -m PyInstaller --noconfirm SleepTimer.spec
 - Single-instance guard (a second launch points at the tray instead of double-scheduling a shutdown)
 - DPI-aware crisp text on 125/150/200% scaling + dark title bar on Win 10/11
 - Confirm before start (louder for irreversible actions); blocks double-start
-- Digit-only inputs with clamping; off-screen geometry restore is clamped to the current monitor
-- Keyboard: Enter start, Esc cancel, Ctrl+Q quit
-- About dialog with version
+- Digit-only inputs with clamping; overflow minutes/seconds carry over (90 minutes → 01:30:00) instead of erroring; off-screen window positions are clamped to the current monitor
+- Keyboard: Enter start, Esc cancel, Space pause/resume, Ctrl+Q quit
+
+## 1.3.0 — the small version
+
+- Fixed `380×470` window: no scrollbar, everything on one screen
+- Big hero countdown; presets and quick chips hide/show with the mode
+- Preferences moved out of the main window into an **Options** dialog
+- Same engine, safety checks, tray, and keyboard shortcuts as 1.2
 
 ## Screenshots
 
@@ -129,6 +136,9 @@ LICENSE               MIT
 | 16 | No console in the exe ⇒ errors vanish | Rotating log file; OS-boundary exceptions are caught and shown, never crash the UI |
 | 17 | Tray balloon spam / stale Cancel item | Tray title updates only on second change; Cancel enables only while a timer runs |
 | 18 | Accidental 3-second shutdown | Durations < 5s (and schedule hits < 5s away) need a second confirmation |
+| 19 | A hijacked `shutdown.exe` earlier on `PATH` could run instead of Windows' own | Resolves `%SystemRoot%\System32\shutdown.exe` first; `PATH` lookup is only a fallback |
+| 20 | A confirm dialog or slow click lets the chosen clock time slip into the past; a target 0.5s away truncates to 0 seconds | Target is computed once with `next_occurrence`, rounded up to at least 1s, then re-checked after the dialog ("That time passed…") |
+| 21 | Pause → extend → resume could jump the end time, and the deadline panel kept showing a stale "ends at" while frozen | Pause clears the wall deadline; resume rebuilds it from the remaining seconds; the panel shows `Paused` |
 
 ## Known limits
 

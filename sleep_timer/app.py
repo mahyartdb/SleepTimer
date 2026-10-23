@@ -1,13 +1,14 @@
-"""Tkinter shell for Sleep Timer — dark, compact, keyboard-friendly."""
+"""Tkinter shell for Sleep Timer — minimal, quiet, keyboard-friendly."""
 
 from __future__ import annotations
 
-import logging
+import math
 import sys
 import tkinter as tk
 import winsound
 from datetime import datetime, timedelta
 from pathlib import Path
+from typing import Literal
 from tkinter import messagebox
 
 from sleep_timer import APP_NAME, __version__
@@ -21,12 +22,11 @@ from sleep_timer.timer import (
     TickInfo,
     format_hms,
     format_hms_compact,
-    seconds_until,
+    next_occurrence,
 )
 from sleep_timer.tray import TrayController, tray_supported
 from sleep_timer.winutil import (
     SingleInstance,
-    clamp_geometry,
     enable_dark_titlebar,
     ensure_dpi_awareness,
     KeepAwake,
@@ -45,20 +45,8 @@ def resource_path(*parts: str) -> Path:
 
 
 class SleepTimerApp:
-    PRESETS = (
-        ("15m", 0, 15),
-        ("30m", 0, 30),
-        ("45m", 0, 45),
-        ("1h", 1, 0),
-        ("1.5h", 1, 30),
-        ("2h", 2, 0),
-    )
-    SCHEDULE_QUICK = (
-        ("+1h", None, None, 60),
-        ("+2h", None, None, 120),
-        ("23:00", 23, 0, None),
-        ("07:00", 7, 0, None),
-    )
+    PRESETS = (("15m", 0, 15), ("30m", 0, 30), ("45m", 0, 45), ("1h", 1, 0), ("1.5h", 1, 30), ("2h", 2, 0))
+    MAX_DURATION = 99 * 3600 + 59 * 60 + 59
 
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
@@ -71,11 +59,13 @@ class SleepTimerApp:
         self._tick_job: str | None = None
         self._beeped_for: int | None = None
         self._last_shown_second: int | None = None
+        self._title = APP_NAME
         self._tray: TrayController | None = None
         self._quitting = False
         self._os_grace_active = False
         self._action_buttons: dict[str, tk.Button] = {}
         self._mode_buttons: dict[str, tk.Button] = {}
+        self._unavailable_actions: set[str] = set()
 
         self.hours_var = tk.StringVar(value=str(self.settings.hours))
         self.mins_var = tk.StringVar(value=str(self.settings.minutes))
@@ -96,20 +86,20 @@ class SleepTimerApp:
         self._bind_keys()
         self._apply_topmost()
         self._start_tray()
-        self._refresh_action_cards()
+        self._refresh_action_buttons()
         self._refresh_mode_buttons()
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
 
         if self.settings.start_minimized and tray_supported() and self._tray:
             self.root.after(200, self._hide_to_tray)
-        self._refresh_mode_panels()
+        self._refresh_mode_panel()
         self._update_idle_preview()
 
     # -- window ----------------------------------------------------------
 
     def _configure_root(self) -> None:
         self.root.title(APP_NAME)
-        self.root.minsize(430, 640)
+        self.root.resizable(False, False)
         self.root.configure(bg=theme.BG)
         enable_dark_titlebar(self.root)
         icon = resource_path("assets", "icon.ico")
@@ -118,303 +108,199 @@ class SleepTimerApp:
                 self.root.iconbitmap(default=str(icon))
             except tk.TclError:
                 pass
-        geo = clamp_geometry(self.root, self.settings.geometry) if self.settings.geometry else ""
-        if geo:
-            try:
-                self.root.geometry(geo)
-            except tk.TclError:
-                self._center(460, 780)
-        else:
-            self._center(460, 780)
-
-    def _center(self, w: int, h: int) -> None:
-        self.root.update_idletasks()
-        sw = self.root.winfo_screenwidth()
-        sh = self.root.winfo_screenheight()
-        w = min(w, sw)
-        h = min(h, sh)
-        x = (sw - w) // 2
-        y = max(0, (sh - h) // 2)
-        self.root.geometry(f"{w}x{h}+{x}+{y}")
+        # Window is fixed-size; restore only the remembered position (+x+y).
+        geo = self.settings.geometry or ""
+        pos = geo[geo.index("+"):] if "+" in geo else ""
+        try:
+            if pos:
+                self.root.geometry(pos)
+            else:
+                self.root.update_idletasks()
+                sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+                self.root.geometry("380x470+%d+%d" % (max(0, (sw - 380) // 2), max(0, (sh - 470) // 2)))
+        except tk.TclError:
+            pass
 
     # -- ui ---------------------------------------------------------------
 
     def _build_ui(self) -> None:
-        outer = tk.Canvas(self.root, bg=theme.BG, highlightthickness=0)
-        scrollbar = tk.Scrollbar(self.root, orient="vertical", command=outer.yview)
-        outer.configure(yscrollcommand=scrollbar.set)
-        outer.pack(side="left", fill="both", expand=True)
-        # Only show the scrollbar when content overflows.
-        self._scrollbar = scrollbar
-        self._outer = outer
-
-        body = tk.Frame(outer, bg=theme.BG)
-        self._body_window = outer.create_window((0, 0), window=body, anchor="nw")
-
-        def _sync_scroll(_e=None) -> None:
-            outer.configure(scrollregion=outer.bbox("all"))
-            try:
-                needs = body.winfo_reqheight() > outer.winfo_height()
-            except tk.TclError:
-                needs = False
-            if needs:
-                scrollbar.pack(side="right", fill="y")
-            else:
-                scrollbar.pack_forget()
-            outer.itemconfig(self._body_window, width=outer.winfo_width())
-
-        body.bind("<Configure>", _sync_scroll)
-        outer.bind("<Configure>", _sync_scroll)
-        outer.bind_all("<MouseWheel>", self._on_mousewheel, add="+")
-
-        self._header(body)
-        self._timer_card(body)
-        self._mode_section(body)
-        self._duration_section(body)
-        self._action_section(body)
-        self._prefs_section(body)
-        self._controls_section(body)
-        self._footer(body)
-        self._sync_scroll = _sync_scroll
-
-    def _on_mousewheel(self, event) -> None:
-        try:
-            if self._body_window is None:
-                return
-            # Only scroll when content overflows.
-            if self._scrollbar.winfo_ismapped():
-                self._outer.yview_scroll(int(-event.delta / 120), "units")
-        except (tk.TclError, AttributeError):
-            pass
-
-    def _section_label(self, parent, text: str) -> None:
-        tk.Label(
-            parent, text=text.upper(), font=(theme.FONT_UI, 8, "bold"),
-            fg=theme.FG_DIM, bg=theme.BG,
-        ).pack(anchor="w", padx=24, pady=(14, 4))
-
-    def _header(self, parent) -> None:
-        header = tk.Frame(parent, bg=theme.BG)
-        header.pack(fill="x", padx=24, pady=(18, 0))
-        left = tk.Frame(header, bg=theme.BG)
-        left.pack(side="left")
-        tk.Label(left, text="\u263e  " + APP_NAME, font=(theme.FONT_UI_SEMIBOLD, 20),
-                 fg=theme.FG, bg=theme.BG).pack(anchor="w")
-        tk.Label(left, text="Set a timer, then go to sleep. Your PC powers down for you.",
-                 font=(theme.FONT_UI, 10), fg=theme.FG_MUTED, bg=theme.BG,
-                 wraplength=340, justify="left").pack(anchor="w", pady=(2, 0))
-        pill = tk.Label(header, text=f"v{__version__}", font=(theme.FONT_UI, 8, "bold"),
-                        fg=theme.ACCENT_SOFT, bg=theme.BG_RAISED, padx=8, pady=3)
-        pill.pack(side="right", anchor="n")
-
-    def _timer_card(self, parent) -> None:
-        card = tk.Frame(parent, bg=theme.BG_CARD, padx=20, pady=16)
-        card.pack(fill="x", padx=24, pady=(14, 0))
-        self.countdown = tk.Label(card, text="00:00:00", font=(theme.FONT_MONO, 44, "bold"),
-                                  fg=theme.ACCENT_SOFT, bg=theme.BG_CARD)
+        # shared horizontal padding; typed loosely so Tk's cnf signature is happy        # Hero: the countdown is the whole point.
+        hero = tk.Frame(self.root, bg=theme.BG, padx=20)
+        hero.pack(fill="x", pady=(22, 0))
+        self.countdown = tk.Label(hero, text="00:00:00", font=(theme.FONT_MONO, 42),
+                                  fg=theme.FG, bg=theme.BG)
         self.countdown.pack()
-        self.ends_at_label = tk.Label(card, text="", font=(theme.FONT_UI, 10),
-                                      fg=theme.FG_MUTED, bg=theme.BG_CARD)
-        self.ends_at_label.pack(pady=(0, 8))
-        self.progress = tk.Canvas(card, height=8, bg=theme.BG_RAISED, highlightthickness=0)
-        self.progress.pack(fill="x", pady=(0, 10))
+        self.subtitle = tk.Label(hero, text="Shut down when time is up", font=(theme.FONT_UI, 9),
+                                 fg=theme.FG_DIM, bg=theme.BG)
+        self.subtitle.pack(pady=(1, 0))
+        self.progress = tk.Canvas(self.root, height=3, bg=theme.BG, highlightthickness=0)
+        self.progress.pack(fill="x", pady=(12, 0))
         self.progress.bind("<Configure>", lambda _e: self._draw_progress())
         self._progress_frac = 0.0
-        pill_row = tk.Frame(card, bg=theme.BG_CARD)
-        pill_row.pack()
-        self.status_pill = tk.Label(pill_row, text="Ready", font=(theme.FONT_UI, 9, "bold"),
-                                    fg=theme.FG_MUTED, bg=theme.BG_RAISED, padx=12, pady=4)
-        self.status_pill.pack()
-        self.status_detail = tk.Label(card, text="", font=(theme.FONT_UI, 9),
-                                      fg=theme.FG_DIM, bg=theme.BG_CARD)
-        self.status_detail.pack(pady=(6, 0))
 
-    def _mode_section(self, parent) -> None:
-        self._section_label(parent, "Mode")
-        row = tk.Frame(parent, bg=theme.BG)
-        row.pack(fill="x", padx=24)
-        for value, text in (("countdown", "\u23f3  Countdown"), ("schedule", "\U0001f557  At clock time")):
-            btn = tk.Button(row, text=text, font=(theme.FONT_UI_SEMIBOLD, 10),
-                            fg=theme.FG_MUTED, bg=theme.BG_RAISED,
+        # Mode + time inputs.
+        self.mode_body = tk.Frame(self.root, bg=theme.BG, padx=20)
+        self.mode_body.pack(fill="x", pady=(18, 0))
+        row = tk.Frame(self.mode_body, bg=theme.BG)
+        srow = tk.Frame(self.mode_body, bg=theme.BG)
+        self._mode_buttons = {}
+        for value, text in (("countdown", "Countdown"), ("schedule", "At clock time")):
+            btn = tk.Button(row, text=text, font=(theme.FONT_UI, 9),
+                            fg="#c5d4e0", bg=theme.BG_BUTTON,
                             activebackground=theme.BG_BUTTON_HOVER, activeforeground=theme.FG,
                             relief="flat", cursor="hand2",
                             command=lambda v=value: self._set_mode(v))
-            btn.pack(side="left", fill="x", expand=True, padx=(0, 6) if value == "countdown" else (6, 0),
-                     ipady=8)
+            btn.pack(side="left", fill="x", expand=True, padx=1, ipady=6)
             self._mode_buttons[value] = btn
-        self.mode_body = tk.Frame(parent, bg=theme.BG)
-        self.mode_body.pack(fill="x")
-        self.countdown_panel = tk.Frame(self.mode_body, bg=theme.BG)
-        self.schedule_panel = tk.Frame(self.mode_body, bg=theme.BG)
-
-    def _duration_section(self, parent) -> None:
-        # Countdown inputs H : M : S
-        box = tk.Frame(self.countdown_panel, bg=theme.BG)
-        box.pack(fill="x", padx=24, pady=(10, 0))
-        vcmd = self.root.register(self._validate_digits)
+        row.pack(fill="x")
         self._time_entries: list[tk.Entry] = []
-        for label, var, maxlen in (("Hours", self.hours_var, 2), ("Minutes", self.mins_var, 2), ("Seconds", self.secs_var, 2)):
-            col = tk.Frame(box, bg=theme.BG)
-            col.pack(side="left", expand=True, fill="x", padx=(0, 8))
-            tk.Label(col, text=label, font=(theme.FONT_UI, 9),
-                     fg=theme.FG_MUTED, bg=theme.BG).pack(anchor="w")
-            entry = tk.Entry(col, textvariable=var, width=5, font=(theme.FONT_UI, 16),
+        vcmd = self.root.register(self._validate_digits)
+        counts = [("Hours", self.hours_var), ("Minutes", self.mins_var), ("Seconds", self.secs_var)]
+        for i, (label, var) in enumerate(counts):
+            col = tk.Frame(row, bg=theme.BG)
+            col.pack(side="left", fill="x", expand=True)
+            entry = tk.Entry(col, textvariable=var, width=4, font=(theme.FONT_UI, 15),
                              bg=theme.BG_INPUT, fg=theme.FG, insertbackground=theme.FG,
+                             disabledbackground=theme.BG_INPUT, disabledforeground=theme.FG_DIM,
                              relief="flat", justify="center",
-                             validate="key", validatecommand=(vcmd, "%P", maxlen))
-            entry.pack(fill="x", ipady=8, pady=(4, 0))
+                             validate="key", validatecommand=(vcmd, "%P", "2"))
+            entry.pack(fill="x", ipady=9, padx=4, side="left")
+            tk.Label(col, text=label, font=(theme.FONT_UI, 8), fg=theme.FG_DIM,
+                     bg=theme.BG).pack(side="left", padx=(0, 4))
             entry.bind("<KeyRelease>", lambda _e: self._update_idle_preview())
             entry.bind("<FocusOut>", lambda _e: self._clamp_time_entries())
             entry.bind("<FocusIn>", lambda e: e.widget.select_range(0, "end"))
             self._time_entries.append(entry)
+            if i in (0, 1):
+                tk.Label(row, text=":", font=(theme.FONT_MONO, 14), fg=theme.FG_DIM,
+                         bg=theme.BG).pack(side="left")
 
-        tk.Label(self.countdown_panel, text="Quick presets", font=(theme.FONT_UI, 9),
-                 fg=theme.FG_MUTED, bg=theme.BG).pack(anchor="w", padx=24, pady=(12, 6))
-        grid = tk.Frame(self.countdown_panel, bg=theme.BG)
-        grid.pack(fill="x", padx=21)
-        for i, (label, h, m) in enumerate(self.PRESETS):
-            btn = tk.Button(grid, text=label, font=(theme.FONT_UI, 10),
-                            fg="#c5d4e0", bg=theme.BG_BUTTON,
-                            activebackground=theme.BG_BUTTON_HOVER, activeforeground=theme.FG,
-                            relief="flat", cursor="hand2",
-                            command=lambda hh=h, mm=m: self._apply_preset(hh, mm))
-            btn.grid(row=i // 3, column=i % 3, sticky="ew", padx=3, pady=3, ipady=7)
-        for c in range(3):
-            grid.columnconfigure(c, weight=1)
-
-        # Schedule inputs
-        sbox = tk.Frame(self.schedule_panel, bg=theme.BG)
-        sbox.pack(fill="x", padx=24, pady=(10, 0))
-        tk.Label(sbox, text="Target time (24-hour)", font=(theme.FONT_UI, 9),
-                 fg=theme.FG_MUTED, bg=theme.BG).pack(anchor="w")
-        row = tk.Frame(sbox, bg=theme.BG)
-        row.pack(anchor="w", pady=(6, 0))
-        for var, maxlen in ((self.sched_hour, 2), (self.sched_min, 2)):
-            entry = tk.Entry(row, textvariable=var, width=4, font=(theme.FONT_UI, 18),
+        for var, end in ((self.sched_hour, False), (self.sched_min, True)):
+            entry = tk.Entry(srow, textvariable=var, width=4, font=(theme.FONT_UI, 15),
                              bg=theme.BG_INPUT, fg=theme.FG, insertbackground=theme.FG,
+                             disabledbackground=theme.BG_INPUT, disabledforeground=theme.FG_DIM,
                              relief="flat", justify="center",
-                             validate="key", validatecommand=(vcmd, "%P", maxlen))
-            entry.pack(side="left", ipady=8, padx=(0, 4))
+                             validate="key", validatecommand=(vcmd, "%P", "2"))
+            entry.pack(side="left", ipady=9, padx=4)
             entry.bind("<KeyRelease>", lambda _e: self._update_idle_preview())
             entry.bind("<FocusOut>", lambda _e: self._clamp_schedule_entries())
             entry.bind("<FocusIn>", lambda e: e.widget.select_range(0, "end"))
-            if var is self.sched_hour:
-                tk.Label(row, text=":", font=(theme.FONT_MONO, 18),
-                         fg=theme.FG, bg=theme.BG).pack(side="left", padx=4)
-        tk.Label(self.schedule_panel,
-                 text="If the time already passed today, the timer uses tomorrow.",
-                 font=(theme.FONT_UI, 9), fg=theme.FG_DIM, bg=theme.BG,
-                 wraplength=380, justify="left").pack(anchor="w", padx=24, pady=(8, 0))
-        qrow = tk.Frame(self.schedule_panel, bg=theme.BG)
-        qrow.pack(fill="x", padx=21, pady=(8, 0))
-        for label, hh, mm, rel in self.SCHEDULE_QUICK:
-            btn = tk.Button(qrow, text=label, font=(theme.FONT_UI, 10),
-                            fg="#c5d4e0", bg=theme.BG_BUTTON,
-                            activebackground=theme.BG_BUTTON_HOVER, activeforeground=theme.FG,
-                            relief="flat", cursor="hand2",
-                            command=lambda h=hh, m=mm, r=rel: self._apply_schedule_quick(h, m, r))
-            btn.pack(side="left", fill="x", expand=True, padx=3, ipady=6)
+            self._time_entries.append(entry)
+        tk.Label(srow, text="  24-hour · tomorrow if passed", font=(theme.FONT_UI, 8),
+                 fg=theme.FG_DIM, bg=theme.BG).pack(side="left")
 
-    def _action_section(self, parent) -> None:
-        self._section_label(parent, "When the timer ends")
-        grid = tk.Frame(parent, bg=theme.BG)
-        grid.pack(fill="x", padx=21)
+        self._countdown_row = row
+        self._sched_row = srow
+
+        # Chips: presets for countdown, quick times for schedule.
+        self.chips = tk.Frame(self.root, bg=theme.BG, padx=20)
+        self.chips.pack(fill="x", pady=(12, 0))
+        self._chip_buttons: list[tk.Button] = []
+        self.countdown_chips = tk.Frame(self.chips, bg=theme.BG)
+        self.countdown_chips.pack(fill="x")
+        for (label, h, m) in self.PRESETS:
+            btn = self._chip(self.countdown_chips, label, lambda hh=h, mm=m: self._apply_preset(hh, mm))
+            btn.pack(side="left", fill="x", expand=True, padx=2, ipady=6)
+            self._chip_buttons.append(btn)
+        self._quick_buttons: list[tk.Button] = []
+        self.schedule_chips = tk.Frame(self.chips, bg=theme.BG)
+        for (label, hh, mm) in (("+1h", None, 60), ("+2h", None, 120), ("23:00", 23, 0), ("07:00", 7, 0)):
+            def apply(h=hh, m=mm) -> None:
+                if h is None:
+                    t = datetime.now() + timedelta(minutes=m)
+                    h, m = t.hour, t.minute
+                self._apply_schedule_quick(h, m)
+            btn = self._chip(self.schedule_chips, label, apply)
+            btn.pack(side="left", fill="x", expand=True, padx=2, ipady=6)
+            self._quick_buttons.append(btn)
+        # Action: one row of pills.
+        tk.Label(self.root, text="WHEN TIME IS UP", font=(theme.FONT_UI, 8, "bold"),
+                 fg=theme.FG_DIM, bg=theme.BG, padx=20).pack(anchor="w", pady=(20, 4))
+        actions_row = tk.Frame(self.root, bg=theme.BG, padx=20)
+        actions_row.pack(fill="x")
         hibernate_ok = power.is_hibernate_available()
-        for i, key in enumerate(power.ACTION_ORDER):
-            spec = power.ACTIONS[key]
-            icon = power.ACTION_ICONS.get(key, "")
-            text = f"{icon}  {spec.label}\n{spec.hint}"
-            state = "normal"
+        for key in power.ACTION_ORDER:
+            state: Literal["normal", "disabled"] = "normal"
             if key == "hibernate" and not hibernate_ok:
-                text = f"{icon}  Hibernate — unavailable\nEnable via powercfg /hibernate on"
                 state = "disabled"
-            btn = tk.Button(grid, text=text, font=(theme.FONT_UI, 10),
-                            fg=theme.FG if state == "normal" else theme.FG_DIM,
-                            bg=theme.BG_BUTTON, justify="left", anchor="w",
-                            activebackground=theme.BG_BUTTON_HOVER, activeforeground=theme.FG,
-                            relief="flat", cursor="hand2", state=state, padx=12, pady=8,
-                            command=lambda k=key: self._select_action(k))
-            btn.grid(row=i // 2, column=i % 2, sticky="ew", padx=3, pady=3)
+                self._unavailable_actions.add(key)
+            btn = self._chip(actions_row, power.ACTION_ICONS.get(key, "") + " " + power.ACTIONS[key].label,
+                             lambda k=key: self._select_action(k), state=state)
+            btn.config(fg=theme.FG_DIM if state == "disabled" else "#c5d4e0")
+            btn.pack(side="left", fill="x", expand=True, padx=2, ipady=8)
             self._action_buttons[key] = btn
-        for c in range(2):
-            grid.columnconfigure(c, weight=1)
+        if self.action.get() in self._unavailable_actions:
+            # Saved action disappeared: fall back to sleep, never silently
+            # to a destructive action.
+            self.action.set("sleep")
 
-    def _prefs_section(self, parent) -> None:
-        self._section_label(parent, "Preferences")
-        grid = tk.Frame(parent, bg=theme.BG)
-        grid.pack(fill="x", padx=24)
-        items = (
-            ("Always on top", self.always_on_top, self._toggle_topmost),
-            ("Close to tray", self.close_to_tray, self._persist_prefs),
-            ("Start minimized", self.start_minimized, self._persist_prefs),
-            ("Keep PC awake while waiting", self.prevent_sleep, self._toggle_keep_awake),
-            ("Force close apps", self.force_close, self._persist_prefs),
-            ("Warning sounds", self.sound_on, self._persist_prefs),
-        )
-        for i, (text, var, cmd) in enumerate(items):
-            cb = tk.Checkbutton(grid, text=text, variable=var, command=cmd,
-                                font=(theme.FONT_UI, 10), fg="#c5d4e0", bg=theme.BG,
-                                activebackground=theme.BG, activeforeground=theme.FG,
-                                selectcolor=theme.BG_RAISED, cursor="hand2", anchor="w")
-            cb.grid(row=i // 2, column=i % 2, sticky="ew", pady=2)
-        for c in range(2):
-            grid.columnconfigure(c, weight=1)
-        tk.Label(parent, text="Force close: shutdown/restart won't wait for unsaved work. Off = safer.",
-                 font=(theme.FONT_UI, 8), fg=theme.FG_DIM, bg=theme.BG,
-                 wraplength=400, justify="left").pack(anchor="w", padx=24, pady=(6, 0))
-
-    def _controls_section(self, parent) -> None:
-        controls = tk.Frame(parent, bg=theme.BG)
-        controls.pack(fill="x", padx=24, pady=(16, 4))
-        self.start_btn = tk.Button(controls, text="\u25b6  Start timer   (Enter)",
-                                   font=(theme.FONT_UI_SEMIBOLD, 12),
-                                   fg="#0b1220", bg=theme.ACCENT,
-                                   activebackground=theme.ACCENT_SOFT, activeforeground="#0b1220",
-                                   relief="flat", cursor="hand2", command=self.start_timer)
-        self.start_btn.pack(fill="x", ipady=11)
-
-        self.running_row = tk.Frame(controls, bg=theme.BG)
-        self.pause_btn = tk.Button(self.running_row, text="\u23f8  Pause",
-                                   font=(theme.FONT_UI_SEMIBOLD, 11), fg=theme.FG, bg=theme.BG_BUTTON,
+        # Controls.
+        self.start_btn = tk.Button(self.root, text="Start", font=(theme.FONT_UI_SEMIBOLD, 12),
+                                   fg="#ffffff", bg=theme.ACCENT_DEEP,
+                                   activebackground=theme.ACCENT, activeforeground="#0b1220",
+                                   relief="flat", cursor="hand2", command=self.start_timer, padx=20)
+        self.start_btn.pack(fill="x", ipady=10, pady=(18, 0))
+        self.running_row = tk.Frame(self.root, bg=theme.BG, padx=20)
+        self.pause_btn = tk.Button(self.running_row, text="Pause", font=(theme.FONT_UI_SEMIBOLD, 11),
+                                   fg=theme.FG, bg=theme.BG_BUTTON,
                                    activebackground=theme.BG_BUTTON_HOVER, activeforeground=theme.FG,
                                    relief="flat", cursor="hand2", command=self.toggle_pause)
-        self.pause_btn.pack(side="left", fill="x", expand=True, ipady=10, padx=(0, 4))
-        self.extend_btn = tk.Button(self.running_row, text="+5 min",
-                                    font=(theme.FONT_UI_SEMIBOLD, 11), fg=theme.FG, bg=theme.BG_BUTTON,
+        self.pause_btn.pack(side="left", fill="x", expand=True, ipady=9, padx=(0, 3))
+        self.extend_btn = tk.Button(self.running_row, text="+5 min", font=(theme.FONT_UI_SEMIBOLD, 11),
+                                    fg=theme.FG, bg=theme.BG_BUTTON,
                                     activebackground=theme.BG_BUTTON_HOVER, activeforeground=theme.FG,
                                     relief="flat", cursor="hand2", command=self.extend_five)
-        self.extend_btn.pack(side="left", fill="x", expand=True, ipady=10, padx=(4, 4))
-        self.cancel_btn = tk.Button(self.running_row, text="Cancel  (Esc)",
-                                    font=(theme.FONT_UI_SEMIBOLD, 11), fg="#fff", bg="#4a2c2c",
-                                    activebackground="#633c3c", activeforeground="#fff",
+        self.extend_btn.pack(side="left", fill="x", expand=True, ipady=9, padx=3)
+        self.cancel_btn = tk.Button(self.running_row, text="Cancel", font=(theme.FONT_UI_SEMIBOLD, 11),
+                                    fg="#fff", bg=theme.DANGER_BG,
+                                    activebackground="#522e2e", activeforeground="#fff",
                                     relief="flat", cursor="hand2", command=self.cancel_timer)
-        self.cancel_btn.pack(side="left", fill="x", expand=True, ipady=10, padx=(4, 0))
+        self.cancel_btn.pack(side="left", fill="x", expand=True, ipady=9, padx=(3, 0))
 
-    def _footer(self, parent) -> None:
-        footer = tk.Frame(parent, bg=theme.BG)
-        footer.pack(fill="x", padx=24, pady=(10, 20))
-        tk.Button(footer, text="About", font=(theme.FONT_UI, 9), fg=theme.FG_MUTED, bg=theme.BG,
-                  activebackground=theme.BG, activeforeground=theme.FG,
-                  relief="flat", cursor="hand2", command=self._show_about).pack(side="left")
-        tk.Label(footer, text="Minimize keeps the timer running",
-                 font=(theme.FONT_UI, 8), fg=theme.FG_DIM, bg=theme.BG).pack(side="right")
+        self.status = tk.Label(self.root, text="Ready", font=(theme.FONT_UI, 8),
+                               fg=theme.FG_DIM, bg=theme.BG, padx=20)
+        self.status.pack(anchor="w", pady=(8, 4))
+
+        footer = tk.Frame(self.root, bg=theme.BG, padx=20)
+        footer.pack(fill="x", pady=(0, 10))
+        tk.Button(footer, text="Options", font=(theme.FONT_UI, 8), fg=theme.FG_MUTED, bg=theme.BG,
+                  activebackground=theme.BG, activeforeground=theme.FG, relief="flat",
+                  cursor="hand2", command=self._show_options).pack(side="left")
+        tk.Label(footer, text=f"v{__version__}", font=(theme.FONT_UI, 8),
+                 fg=theme.FG_DIM, bg=theme.BG).pack(side="right")
+
+    def _chip(self, parent, text: str, command,
+              state: Literal["normal", "active", "disabled"] = "normal") -> tk.Button:
+        return tk.Button(parent, text=text, font=(theme.FONT_UI, 9), state=state,
+                         fg="#c5d4e0", bg=theme.BG_BUTTON,
+                         activebackground=theme.BG_BUTTON_HOVER, activeforeground=theme.FG,
+                         relief="flat", cursor="hand2", command=command)
 
     # -- input helpers --------------------------------------------------------
 
     def _validate_digits(self, proposed: str, maxlen: str) -> bool:
-        if proposed == "":
-            return True
         try:
             n = int(maxlen)
         except ValueError:
-            n = 3
-        return proposed.isdigit() and len(proposed) <= n
+            n = 2
+        return proposed == "" or (proposed.isdigit() and len(proposed) <= n)
 
     def _clamp_time_entries(self) -> None:
         self.hours_var.set(self._clamp_num(self.hours_var.get(), 0, 99, 0))
-        self.mins_var.set(self._clamp_num(self.mins_var.get(), 0, 59, 30 if self.mins_var.get().strip() == "" else 0))
-        self.secs_var.set(self._clamp_num(self.secs_var.get(), 0, 59, 0))
+        self.mins_var.set(self._clamp_num(self.mins_var.get(), 0, 99, 0))
+        self.secs_var.set(self._clamp_num(self.secs_var.get(), 0, 99, 0))
+        total = self._parse_duration(show_errors=False)
+        if total:
+            self._write_duration(total)
         self._update_idle_preview()
+
+    def _write_duration(self, total: int) -> None:
+        """Carry overflow (90 min, 90 s) into the larger field."""
+        hours, rem = divmod(max(0, total), 3600)
+        mins, secs = divmod(rem, 60)
+        self.hours_var.set(str(hours))
+        self.mins_var.set(str(mins))
+        self.secs_var.set(str(secs))
 
     def _clamp_schedule_entries(self) -> None:
         try:
@@ -440,8 +326,17 @@ class SleepTimerApp:
     def _bind_keys(self) -> None:
         self.root.bind("<Return>", lambda _e: self.start_timer())
         self.root.bind("<Escape>", lambda _e: self.cancel_timer())
+        self.root.bind("<space>", self._on_space)
         self.root.bind("<Control-s>", lambda _e: self.start_timer())
         self.root.bind("<Control-q>", lambda _e: self._quit_app())
+
+    def _on_space(self, event) -> str | None:
+        if isinstance(event.widget, (tk.Entry, tk.Button)):
+            return None
+        if self.engine.is_active and not self._os_grace_active:
+            self.toggle_pause()
+            return "break"
+        return None
 
     def _start_tray(self) -> None:
         if not tray_supported():
@@ -462,26 +357,20 @@ class SleepTimerApp:
         if self.engine.is_active:
             return
         self.mode.set(value)
-        self._refresh_mode_panels()
-        self._refresh_mode_buttons()
-        self._update_idle_preview()
-
-    def _on_mode_change(self) -> None:
-        self._refresh_mode_panels()
+        self._refresh_mode_panel()
         self._refresh_mode_buttons()
         self._update_idle_preview()
 
     def _refresh_mode_buttons(self) -> None:
-        current = self.mode.get()
         for value, btn in self._mode_buttons.items():
-            active = value == current
-            btn.config(bg=theme.ACCENT_DEEP if active else theme.BG_RAISED,
-                       fg=theme.FG if active else theme.FG_MUTED)
+            active = value == self.mode.get()
+            btn.config(bg=theme.ACCENT_DEEP if active else theme.BG_BUTTON,
+                       fg=theme.FG if active else "#c5d4e0")
 
-    def _refresh_action_cards(self) -> None:
+    def _refresh_action_buttons(self) -> None:
         current = self.action.get()
         for key, btn in self._action_buttons.items():
-            if str(btn.cget("state")) == "disabled":
+            if key in self._unavailable_actions:
                 continue
             active = key == current
             btn.config(bg=theme.ACCENT_DEEP if active else theme.BG_BUTTON,
@@ -491,20 +380,18 @@ class SleepTimerApp:
         if self.engine.is_active:
             return
         self.action.set(key)
-        self._refresh_action_cards()
+        self._refresh_action_buttons()
         self._update_idle_preview()
 
-    def _refresh_mode_panels(self) -> None:
-        self.countdown_panel.pack_forget()
-        self.schedule_panel.pack_forget()
-        if self.mode.get() == "schedule":
-            self.schedule_panel.pack(fill="x")
-        else:
-            self.countdown_panel.pack(fill="x")
-        try:
-            self._sync_scroll()
-        except (AttributeError, tk.TclError):
-            pass
+    def _refresh_mode_panel(self) -> None:
+        is_sched = self.mode.get() == "schedule"
+        show, hide = (self._sched_row, self._countdown_row) if is_sched else (self._countdown_row, self._sched_row)
+        chips_on, chips_off = (self.schedule_chips, self.countdown_chips) if is_sched else (self.countdown_chips, self.schedule_chips)
+        hide.pack_forget()
+        chips_off.pack_forget()
+        show.pack(fill="x", pady=(8, 0))
+        chips_on.pack(fill="x")
+        self._refresh_mode_buttons()
 
     def _apply_preset(self, hours: int, minutes: int) -> None:
         if self.engine.is_active:
@@ -512,25 +399,19 @@ class SleepTimerApp:
         self.hours_var.set(str(hours))
         self.mins_var.set(str(minutes))
         self.secs_var.set("0")
-        self.mode.set("countdown")
-        self._refresh_mode_panels()
-        self._refresh_mode_buttons()
+        if self.mode.get() != "countdown":
+            self.mode.set("countdown")
+            self._refresh_mode_panel()
         self._update_idle_preview()
-        total = hours * 3600 + minutes * 60
-        self._set_status("idle", "Ready", f"Preset: {format_hms_compact(total)}")
 
-    def _apply_schedule_quick(self, hh: int | None, mm: int | None, rel_minutes: int | None) -> None:
+    def _apply_schedule_quick(self, hh: int, mm: int) -> None:
         if self.engine.is_active:
             return
-        if rel_minutes is not None:
-            target = datetime.now() + timedelta(minutes=rel_minutes)
-            hh, mm = target.hour, target.minute
-        assert hh is not None and mm is not None
         self.sched_hour.set(f"{hh:02d}")
         self.sched_min.set(f"{mm:02d}")
-        self.mode.set("schedule")
-        self._refresh_mode_panels()
-        self._refresh_mode_buttons()
+        if self.mode.get() != "schedule":
+            self.mode.set("schedule")
+            self._refresh_mode_panel()
         self._update_idle_preview()
 
     # -- idle preview ----------------------------------------------------------
@@ -540,40 +421,46 @@ class SleepTimerApp:
             return
         self._progress_frac = 0.0
         self._draw_progress()
+        action_text = power.action_label(self.action.get()).lower()
         if self.mode.get() == "schedule":
             parsed = self._parse_schedule()
             if parsed is None:
-                self.countdown.config(text="--:--:--", fg=theme.ACCENT_SOFT)
-                self.ends_at_label.config(text="Enter hour 0–23 and minute 0–59")
+                self.countdown.config(text="--:--:--", fg=theme.FG_DIM)
+                self.subtitle.config(text="Enter hour 0–23 and minute 0–59")
+                self._set_status("Ready")
                 return
             hour, minute = parsed
-            try:
-                secs = seconds_until(hour, minute)
-            except ValueError:
-                self.countdown.config(text="--:--:--", fg=theme.ACCENT_SOFT)
-                return
-            self.countdown.config(text=format_hms(secs), fg=theme.ACCENT_SOFT)
-            ends = self._schedule_target(hour, minute)
-            self.ends_at_label.config(text=f"Ends at {ends.strftime('%H:%M')}  ·  in {format_hms_compact(secs)}")
-            self._set_status("idle", "Ready", f"At {hour:02d}:{minute:02d} — {power.action_label(self.action.get())}")
+            target, secs = self._schedule_plan(hour, minute)
+            self.countdown.config(text=format_hms(secs), fg=theme.FG)
+            self.subtitle.config(text=f"{power.action_label(self.action.get())} at {self._when_label(target)}")
+            self._set_status(f"Ready · {action_text}")
             return
         total = self._parse_duration(show_errors=False)
         if total is None:
-            self.countdown.config(text="00:00:00", fg=theme.ACCENT_SOFT)
-            self.ends_at_label.config(text="")
+            self.countdown.config(text="00:00:00", fg=theme.FG_DIM)
+            self.subtitle.config(text="")
+            self._set_status("Ready")
             return
-        self.countdown.config(text=format_hms(total), fg=theme.ACCENT_SOFT)
+        self.countdown.config(text=format_hms(total), fg=theme.FG)
         ends = datetime.now() + timedelta(seconds=total)
-        self.ends_at_label.config(text=f"Ends at {ends.strftime('%H:%M:%S')}  ·  in {format_hms_compact(total)}")
-        self._set_status("idle", "Ready", f"Will {power.action_label(self.action.get()).lower()}")
+        self.subtitle.config(
+            text=f"{power.action_label(self.action.get())} at {self._when_label(ends, with_seconds=True)}")
+        self._set_status(f"Ready · {action_text}")
+
+    def _schedule_plan(self, hour: int, minute: int) -> tuple[datetime, int]:
+        now = datetime.now()
+        target = next_occurrence(hour, minute, now=now)
+        return target, max(1, math.ceil((target - now).total_seconds()))
 
     @staticmethod
-    def _schedule_target(hour: int, minute: int) -> datetime:
-        now = datetime.now()
-        target = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
-        if target <= now:
-            target += timedelta(days=1)
-        return target
+    def _when_label(target: datetime, *, with_seconds: bool = False) -> str:
+        text = target.strftime("%H:%M:%S" if with_seconds else "%H:%M")
+        days = (target.date() - datetime.now().date()).days
+        if days == 1:
+            return f"{text} tomorrow"
+        if days > 1:
+            return f"{text} {target:%a}"
+        return text
 
     # -- parse -----------------------------------------------------------------
 
@@ -586,13 +473,9 @@ class SleepTimerApp:
             if show_errors:
                 messagebox.showerror("Invalid time", "Hours, minutes and seconds must be whole numbers.")
             return None
-        if hours < 0 or mins < 0 or secs < 0:
+        if min(hours, mins, secs) < 0:
             if show_errors:
                 messagebox.showerror("Invalid time", "Time cannot be negative.")
-            return None
-        if mins > 59 or secs > 59:
-            if show_errors:
-                messagebox.showerror("Invalid time", "Minutes and seconds must be 0–59.")
             return None
         if hours > 99:
             if show_errors:
@@ -603,7 +486,7 @@ class SleepTimerApp:
             if show_errors:
                 messagebox.showerror("Invalid time", "Set a time greater than zero.")
             return None
-        if total > 99 * 3600 + 59 * 60 + 59:
+        if total > self.MAX_DURATION:
             if show_errors:
                 messagebox.showerror("Invalid time", "Maximum duration is 99:59:59.")
             return None
@@ -640,36 +523,25 @@ class SleepTimerApp:
             return
 
         mode = self.mode.get()
+        target: datetime | None = None
         if mode == "schedule":
             parsed = self._parse_schedule(show_errors=True)
             if parsed is None:
                 return
             hour, minute = parsed
-            try:
-                total = seconds_until(hour, minute)
-            except ValueError as exc:
-                messagebox.showerror("Invalid time", str(exc))
-                return
-            # seconds_until rounds the target :00 down to whole minutes; if the
-            # user picked the current minute the result can be a few seconds.
+            target, total = self._schedule_plan(hour, minute)
             if total < 5:
-                if not messagebox.askyesno(
-                    "Very soon",
-                    f"That time is only {total}s away.\n\nStart anyway?",
-                ):
+                if not messagebox.askyesno("Very soon", f"That time is only {total}s away.\n\nStart anyway?"):
                     return
-                total = max(1, total)
-            summary = f"Your PC will {spec.label.lower()} at {hour:02d}:{minute:02d}\n(in {format_hms(total)})."
+            summary = f"Your PC will {spec.label.lower()} at {self._when_label(target)} (in {format_hms(total)})."
         else:
             total = self._parse_duration(show_errors=True)
             if total is None:
                 return
+            self._write_duration(total)
             hour = minute = 0
             if total < 5:
-                if not messagebox.askyesno(
-                    "Very short timer",
-                    f"Only {total}s — start anyway?",
-                ):
+                if not messagebox.askyesno("Very short timer", f"Only {total}s — start anyway?"):
                     return
             summary = f"Your PC will {spec.label.lower()} in {format_hms(total)}."
         if warn:
@@ -677,10 +549,14 @@ class SleepTimerApp:
         if spec.irreversible:
             summary += "\n\nUnsaved work will be lost!" if not self.force_close.get() else \
                 "\n\nForce-close is ON: unsaved work will be lost!"
-        if self.force_close.get() and action_key in ("shutdown", "restart"):
-            summary += "\n(Force close apps: /f)"
 
         if not messagebox.askyesno("Confirm timer", f"{summary}\n\nStart the timer?"):
+            return
+
+        if target is not None and datetime.now() >= target:
+            messagebox.showinfo("Time passed",
+                                "That time passed while the dialog was open.\nPick a time a little further out.")
+            self._update_idle_preview()
             return
 
         self._persist_from_ui()
@@ -688,9 +564,10 @@ class SleepTimerApp:
         self._last_shown_second = None
 
         try:
-            if mode == "schedule":
+            if mode == "schedule" and target is not None:
                 self.engine.start_schedule(
                     hour, minute, action_key,
+                    target=target,
                     warn_seconds=self.settings.warn_seconds,
                     local_grace_seconds=spec.local_grace_seconds,
                 )
@@ -708,7 +585,7 @@ class SleepTimerApp:
         if self.keep_awake.enabled:
             self.keep_awake.acquire()
         self._set_running_ui(True)
-        self._set_status("run", "Running", f"Will {spec.label.lower()}")
+        self._set_status("Running")
         if self._tray:
             self._tray.set_active(True)
             self._tray.set_title(f"{APP_NAME} — {format_hms(self.engine.remaining_seconds)}")
@@ -720,13 +597,13 @@ class SleepTimerApp:
             return
         if self.engine.is_paused:
             self.engine.resume()
-            self.pause_btn.config(text="\u23f8  Pause")
+            self.pause_btn.config(text="Pause")
             log.info("timer resumed")
         else:
             if self.engine.state is not TimerState.RUNNING:
                 return  # don't pause during final local grace
             self.engine.pause()
-            self.pause_btn.config(text="\u25b6  Resume")
+            self.pause_btn.config(text="Resume")
             log.info("timer paused")
 
     def extend_five(self) -> None:
@@ -736,8 +613,7 @@ class SleepTimerApp:
             return
         try:
             if self.engine.extend(300):
-                ends = self.engine.ends_at.strftime("%H:%M:%S") if self.engine.ends_at else ""
-                self._set_status("run", "Running", f"Extended +5 min · ends {ends}")
+                self._beeped_for = None
                 log.info("timer extended +5min")
         except ValueError as exc:
             messagebox.showerror("Could not extend", str(exc))
@@ -750,9 +626,9 @@ class SleepTimerApp:
         self.keep_awake.release()
         power.abort_pending_shutdown()
         self._set_running_ui(False)
-        self.countdown.config(fg=theme.ACCENT_SOFT)
+        self._set_title()
         if was_active:
-            self._set_status("idle", "Cancelled", "PC will stay on")
+            self._set_status("Cancelled · PC will stay on")
             if self._tray:
                 self._tray.set_active(False)
                 self._tray.set_title(APP_NAME)
@@ -763,32 +639,24 @@ class SleepTimerApp:
     def _set_running_ui(self, running: bool) -> None:
         if running:
             self.start_btn.pack_forget()
-            self.running_row.pack(fill="x")
-            self.pause_btn.config(text="\u23f8  Pause")
+            self.running_row.pack(fill="x", pady=(18, 0))
+            self.pause_btn.config(text="Pause")
         else:
             self.running_row.pack_forget()
-            self.start_btn.pack(fill="x", ipady=11)
+            self.start_btn.pack(fill="x", ipady=10, pady=(18, 0))
         try:
             self.pause_btn.config(state="normal")
             self.extend_btn.config(state="normal")
         except tk.TclError:
             pass
-        state = "disabled" if running else "normal"
+        state: Literal["normal", "disabled"] = "disabled" if running else "normal"
         for entry in getattr(self, "_time_entries", []):
             try:
                 entry.config(state=state)
             except tk.TclError:
                 pass
-        for btn in self._action_buttons.values():
-            try:
-                if str(btn.cget("state")) != "disabled" or not running:
-                    # Keep hibernate-unavailable disabled forever.
-                    if "unavailable" in str(btn.cget("text")).lower():
-                        continue
-                    btn.config(state=state)
-            except tk.TclError:
-                pass
-        for btn in self._mode_buttons.values():
+        for btn in (*self._action_buttons.values(), *self._mode_buttons.values(),
+                    *self._chip_buttons, *self._quick_buttons):
             try:
                 btn.config(state=state)
             except tk.TclError:
@@ -824,13 +692,15 @@ class SleepTimerApp:
         self.countdown.config(text=format_hms(info.remaining_seconds))
         self._progress_frac = info.progress
         self._draw_progress()
+        label = power.action_label(info.action_key).lower()
         if info.paused:
-            self.countdown.config(fg=theme.FG_MUTED)
-            self._set_status("pause", "Paused", "Resume or Cancel")
+            self.countdown.config(fg=theme.FG_DIM)
+            self.subtitle.config(text="Paused")
+            self._set_status("Paused")
         elif info.state is TimerState.LOCAL_GRACE:
             self.countdown.config(fg=theme.DANGER)
-            self._set_status("grace", "Final warning",
-                             f"{power.action_label(info.action_key).lower()} very soon — Cancel still works")
+            self.subtitle.config(fg=theme.DANGER, text=f"{label} very soon — Cancel still works")
+            self._set_status("Final warning", theme.DANGER)
             self._maybe_beep(info.remaining_seconds)
             try:
                 self.pause_btn.config(state="disabled")
@@ -839,19 +709,15 @@ class SleepTimerApp:
                 pass
         elif info.in_warn_window:
             self.countdown.config(fg=theme.WARN)
-            self._set_status("warn", "Running",
-                             f"Will {power.action_label(info.action_key).lower()} — {format_hms_compact(info.remaining_seconds)} left")
+            self.subtitle.config(fg=theme.WARN, text=f"{label} — {format_hms_compact(info.remaining_seconds)} left")
+            self._set_status("Running", theme.WARN)
             self._maybe_beep(info.remaining_seconds)
         else:
-            self.countdown.config(fg=theme.ACCENT_SOFT)
-            self._set_status("run", "Running",
-                             f"Will {power.action_label(info.action_key).lower()}")
-        if self.engine.ends_at is not None:
-            try:
-                self.ends_at_label.config(
-                    text=f"Ends at {self.engine.ends_at.strftime('%H:%M:%S')}  ·  in {format_hms_compact(info.remaining_seconds)}")
-            except (tk.TclError, AttributeError, ValueError):
-                pass
+            self.countdown.config(fg=theme.FG)
+            self.subtitle.config(fg=theme.FG_DIM,
+                                 text=f"{label} at {self._when_label(self.engine.ends_at, with_seconds=True)}" if self.engine.ends_at else label)
+            self._set_status("Running")
+        self._set_title(("Paused · " if info.paused else "") + format_hms(info.remaining_seconds))
         if self._tray and self._last_shown_second != info.remaining_seconds:
             self._last_shown_second = info.remaining_seconds
             try:
@@ -878,18 +744,19 @@ class SleepTimerApp:
         except tk.TclError:
             pass
 
-    def _set_status(self, kind: str, title: str, detail: str = "") -> None:
-        styles = {
-            "idle": (theme.FG_MUTED, theme.BG_RAISED),
-            "run": (theme.ACCENT_SOFT, theme.ACCENT_DEEP),
-            "warn": ("#f0c090", theme.WARN_BG),
-            "grace": ("#f0a0a0", theme.DANGER_BG),
-            "pause": (theme.FG_MUTED, theme.BG_RAISED),
-        }
-        fg, bg = styles.get(kind, styles["idle"])
+    def _set_status(self, text: str, fg: str = theme.FG_DIM) -> None:
         try:
-            self.status_pill.config(text=title, fg=fg, bg=bg)
-            self.status_detail.config(text=detail)
+            self.status.config(text=text, fg=fg)
+        except tk.TclError:
+            pass
+
+    def _set_title(self, text: str = "") -> None:
+        title = f"{text} — {APP_NAME}" if text else APP_NAME
+        if title == self._title:
+            return
+        self._title = title
+        try:
+            self.root.title(title)
         except tk.TclError:
             pass
 
@@ -903,7 +770,6 @@ class SleepTimerApp:
                 winsound.MessageBeep(winsound.MB_ICONEXCLAMATION)
             except RuntimeError:
                 pass
-            # Visual flash so a muted PC still warns.
             try:
                 self.root.bell()
             except tk.TclError:
@@ -915,6 +781,7 @@ class SleepTimerApp:
         self._stop_tick_loop()
         self.keep_awake.release()
         self._set_running_ui(False)
+        self._set_title()
         if self._tray:
             self._tray.set_active(False)
             self._tray.set_title(APP_NAME)
@@ -922,24 +789,24 @@ class SleepTimerApp:
         log.info("timer fired action=%s force=%s", action_key, force)
         try:
             ok, message = power.execute(action_key, force=force)
-        except Exception as exc:  # never let the OS boundary crash the UI
+        except Exception as exc:
             log.exception("power action crashed")
             ok, message = False, str(exc)
         if not ok:
-            self._show_from_tray()  # failure dialog must be visible
-            self._set_status("idle", "Action failed", "")
+            self._show_from_tray()
+            self._set_status("Action failed", theme.DANGER)
             messagebox.showerror("Action failed", message)
             self._update_idle_preview()
             return
         label = power.action_label(action_key)
         if action_key in ("shutdown", "restart"):
-            self._show_from_tray()  # grace countdown must be visible for Cancel
+            self._show_from_tray()
             grace = power.ACTIONS[action_key].os_grace_seconds
             self._watch_os_grace(grace, label)
             if self._tray:
                 self._tray.notify(APP_NAME, f"{label} in {grace}s. Cancel to abort.")
         else:
-            self._set_status("idle", f"{label} sent", "")
+            self._set_status(f"{label} sent")
             if self._tray:
                 self._tray.notify(APP_NAME, f"{label} triggered.")
             self._update_idle_preview()
@@ -948,7 +815,6 @@ class SleepTimerApp:
         """Keep Cancel armed for the OS abort window after shutdown/restart."""
         self._os_grace_active = True
         self._set_running_ui(True)
-        # During OS grace only Cancel is meaningful.
         try:
             self.pause_btn.config(state="disabled")
             self.extend_btn.config(state="disabled")
@@ -958,7 +824,8 @@ class SleepTimerApp:
         def step(left: int) -> None:
             if self._quitting or not getattr(self, "_os_grace_active", False):
                 return
-            self._set_status("grace", f"{label} queued", f"Cancel aborts ({left}s)")
+            self._set_status(f"{label} queued · Cancel aborts ({left}s)", theme.DANGER)
+            self._set_title(f"{label} in {left}s")
             self.countdown.config(text=format_hms(left), fg=theme.DANGER)
             self._progress_frac = 1.0
             self._draw_progress()
@@ -970,13 +837,64 @@ class SleepTimerApp:
                 except tk.TclError:
                     pass
                 self._set_running_ui(False)
+                self._set_title()
                 self._update_idle_preview()
                 return
             self.root.after(1000, lambda: step(left - 1))
 
         step(seconds)
 
-    # -- prefs / about / close -----------------------------------------------------
+    # -- options / close -----------------------------------------------------
+
+    def _show_options(self) -> None:
+        if getattr(self, "_options_win", None) is not None:
+            try:
+                self._options_win.focus_force()
+            except tk.TclError:
+                pass
+            return
+        win = tk.Toplevel(self.root)
+        self._options_win = win
+        win.title("Options")
+        win.configure(bg=theme.BG)
+        win.resizable(False, False)
+        win.transient(self.root)
+        win.grab_set()
+        body = tk.Frame(win, bg=theme.BG, padx=20, pady=16)
+        body.pack(fill="both", expand=True)
+        items = (
+            ("Always on top", self.always_on_top, self._toggle_topmost),
+            ("Close to tray", self.close_to_tray, self._persist_prefs),
+            ("Start minimized", self.start_minimized, self._persist_prefs),
+            ("Keep PC awake while waiting", self.prevent_sleep, self._toggle_keep_awake),
+            ("Force close apps on shutdown/restart", self.force_close, self._persist_prefs),
+            ("Warning sounds", self.sound_on, self._persist_prefs),
+        )
+        for text, var, cmd in items:
+            tk.Checkbutton(body, text=text, variable=var, command=cmd,
+                           font=(theme.FONT_UI, 10), fg="#c5d4e0", bg=theme.BG,
+                           activebackground=theme.BG, activeforeground=theme.FG,
+                           selectcolor=theme.BG_INPUT, cursor="hand2", anchor="w")\
+                .pack(fill="x", pady=3)
+        tk.Label(body, text="Force close adds /f to shutdown/restart: Windows won't wait\n"
+                            "for unsaved work. Off = safer.",
+                 font=(theme.FONT_UI, 8), fg=theme.FG_DIM, bg=theme.BG, justify="left")\
+            .pack(anchor="w", fill="x", pady=(8, 10))
+        tk.Button(body, text="Done", font=(theme.FONT_UI_SEMIBOLD, 10), fg=theme.FG,
+                  bg=theme.BG_BUTTON, activebackground=theme.BG_BUTTON_HOVER,
+                  activeforeground=theme.FG, relief="flat", cursor="hand2",
+                  command=win.destroy).pack(fill="x", ipady=6)
+        win.update_idletasks()
+        x = self.root.winfo_rootx() + (self.root.winfo_width() - win.winfo_width()) // 2
+        y = self.root.winfo_rooty() + (self.root.winfo_height() - win.winfo_height()) // 2
+        win.geometry(f"+{max(0, x)}+{max(0, y)}")
+
+        def destroy() -> None:
+            self._options_win = None
+
+        win.protocol("WM_DELETE_WINDOW", destroy)
+        win.bind("<Escape>", lambda _e: destroy())
+        win.bind("<Return>", lambda _e: destroy())
 
     def _toggle_topmost(self) -> None:
         self._apply_topmost()
@@ -999,35 +917,14 @@ class SleepTimerApp:
     def _persist_prefs(self) -> None:
         self._persist_from_ui()
 
-    def _show_about(self) -> None:
-        tray_note = "System tray is available." if tray_supported() else "Install pystray and Pillow for tray support."
-        messagebox.showinfo(
-            f"About {APP_NAME}",
-            f"{APP_NAME} {__version__}\n\n"
-            "Schedule shut down, restart, sleep, hibernate, or lock.\n"
-            "Settings are saved under %APPDATA%\\SleepTimer\\.\n\n"
-            f"{tray_note}\n\n"
-            "Shortcuts: Enter start · Esc cancel · Ctrl+Q quit\n"
-            "While running: Pause · +5 min · Cancel\n\n"
-            "Safety: shut down / restart close your apps. "
-            "Force-close is off by default so Windows can still ask.\n\n"
-            "MIT License.",
-        )
-
     def _persist_from_ui(self) -> None:
         s = self.settings
-        try:
-            s.hours = int(self.hours_var.get().strip() or "0")
-        except ValueError:
-            s.hours = 0
-        try:
-            s.minutes = int(self.mins_var.get().strip() or "30")
-        except ValueError:
-            s.minutes = 30
-        try:
-            s.seconds = int(self.secs_var.get().strip() or "0")
-        except ValueError:
-            s.seconds = 0
+        total = self._parse_duration(show_errors=False)
+        if total:
+            s.hours, rem = divmod(total, 3600)
+            s.minutes, s.seconds = divmod(rem, 60)
+        else:
+            s.hours, s.minutes, s.seconds = 0, 30, 0
         s.action = self.action.get()
         s.mode = self.mode.get()
         parsed = self._parse_schedule(show_errors=False)
@@ -1073,10 +970,7 @@ class SleepTimerApp:
 
     def _quit_app(self) -> None:
         if self.engine.is_active or self._os_grace_active:
-            if not messagebox.askyesno(
-                "Timer still running",
-                "A timer is still running. Quit and cancel it?",
-            ):
+            if not messagebox.askyesno("Timer still running", "A timer is still running. Quit and cancel it?"):
                 return
             self._os_grace_active = False
             self.cancel_timer()

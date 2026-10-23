@@ -4,17 +4,20 @@ from __future__ import annotations
 
 import threading
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable, cast
 
 _tray_available = False
 try:
-    import pystray
-    from PIL import Image
-
-    _tray_available = True
+    import pystray as _pystray_mod
+    from PIL import Image as _image_mod
 except ImportError:
-    pystray = None  # type: ignore
-    Image = None  # type: ignore
+    _pystray_mod = None  # type: ignore[assignment]
+    _image_mod = None  # type: ignore[assignment]
+
+# Optional dependency: treat as Any so missing pystray never breaks typing.
+pystray = cast(Any, _pystray_mod)
+Image = cast(Any, _image_mod)
+_tray_available = _pystray_mod is not None and _image_mod is not None
 
 
 def tray_supported() -> bool:
@@ -27,16 +30,16 @@ class TrayController:
         *,
         app_name: str,
         icon_path: Path | None,
-        on_show: Callable[[], None],
-        on_cancel: Callable[[], None],
-        on_quit: Callable[[], None],
+        on_show: Callable[[], object],
+        on_cancel: Callable[[], object],
+        on_quit: Callable[[], object],
     ) -> None:
         self._app_name = app_name
         self._icon_path = icon_path
         self._on_show = on_show
         self._on_cancel = on_cancel
         self._on_quit = on_quit
-        self._icon: object | None = None
+        self._icon: Any = None
         self._thread: threading.Thread | None = None
         self._timer_active = False
         self._lock = threading.Lock()
@@ -101,7 +104,7 @@ class TrayController:
 
     # -- internals --------------------------------------------------------
 
-    def _safe(self, fn: Callable[[], None]) -> None:
+    def _safe(self, fn: Callable[[], object]) -> None:
         try:
             fn()
         except Exception:
@@ -125,7 +128,7 @@ class TrayController:
                 img = Image.open(self._icon_path)
                 # Tray wants a small bitmap; 64px scales cleanly on 100-200%.
                 if max(img.size) > 64:
-                    img = img.resize((64, 64), Image.LANCZOS)
+                    img = img.resize((64, 64), Image.Resampling.LANCZOS)
                 return img.convert("RGBA")
             except Exception:
                 pass
