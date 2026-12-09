@@ -1,0 +1,40 @@
+[package]
+name = "sleep-timer"
+version = "2.0.0"
+edition = "2024"
+rust-version = "1.95"
+description = "A quiet Windows sleep timer"
+license = "MIT"
+
+[[bin]]
+name = "SleepTimer"
+path = "src/main.rs"
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
+eframe = { version = "0.37", default-features = false, features = [
+    "accesskit",
+    "clipboard",
+    "default_fonts",
+    "glow",
+] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tray-icon = "0.24"
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Security",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Power",
+    "Win32_System_Shutdown",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
