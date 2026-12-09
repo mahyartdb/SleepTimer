@@ -10,6 +10,9 @@ on:
 env:
   CARGO_TERM_COLOR: always
 
+permissions:
+  contents: write
+
 jobs:
   # Headless tests run on every Linux push/PR: the core crate is pure Rust
   # and must stay platform-free so its invariants stay CI-testable.
