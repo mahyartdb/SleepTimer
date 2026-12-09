@@ -6,12 +6,14 @@ pub mod audit;
 pub mod clock;
 pub mod commands;
 pub mod ipc;
+pub mod media;
 pub mod migrate;
 pub mod persistence;
 pub mod power;
 pub mod power_events;
 pub mod single_instance;
 pub mod timer_thread;
+pub mod toast;
 
 #[cfg(test)]
 mod migrate_test;

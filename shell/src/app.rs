@@ -32,12 +32,19 @@ const QUICK_TIMES: [(&str, Option<(u32, u32)>); 4] = [
     ("07:00", Some((7, 0))),
 ];
 
+/// Set by the toast's Abort button; drained by the pump each frame.
+static GRACE_ABORT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Which input mode the idle UI shows.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     Countdown,
     Schedule,
+    MediaEnd,
 }
+
+/// Hard cap for the media-end trigger: it always terminates.
+const MEDIA_CAP_MS: i64 = 6 * 3600 * 1000;
 
 #[derive(Clone)]
 enum Modal {
@@ -54,6 +61,8 @@ pub struct SleepTimerApp {
     settings: Settings,
     timer: std::sync::Arc<TimerShared>,
     events_rx: std::sync::mpsc::Receiver<Event>,
+    events_tx: std::sync::Arc<PokeChannel>,
+    media_watch: Option<std::thread::JoinHandle<()>>,
     ui_rx: std::sync::mpsc::Receiver<UiCmd>,
     /// Sleep-refusal watchdog: when set, we expect PBT_APMSUSPEND by then.
     suspend_expected_by: Option<std::time::Instant>,
@@ -87,6 +96,7 @@ impl SleepTimerApp {
     pub fn new(cc: &eframe::CreationContext<'_>, settings: Settings, start_hidden: bool) -> Self {
         theme::install(&cc.egui_ctx);
         cc.egui_ctx.enable_accesskit();
+        sleep_timer_platform::toast::init();
 
         // The egui pump only runs during repaints, and an idle app does
         // not repaint. Core events arrive on this channel; poke a repaint
@@ -94,12 +104,18 @@ impl SleepTimerApp {
         let timer = TimerShared::new();
         let (tx, rx) = poke_channel(cc.egui_ctx.clone());
         let (ui_tx, ui_rx) = std::sync::mpsc::channel();
-        sleep_timer_platform::timer_thread::spawn(
-            std::sync::Arc::clone(&timer),
-            WinClock,
-            tx.clone(),
+        let poke = std::sync::Arc::new(tx);
+        sleep_timer_platform::timer_thread::spawn(std::sync::Arc::clone(&timer), WinClock, {
+            let poke = std::sync::Arc::clone(&poke);
+            move |event| poke.send(event)
+        });
+        sleep_timer_platform::power_events::spawn(
+            {
+                let poke = std::sync::Arc::clone(&poke);
+                move |event| poke.send(event)
+            },
+            ui_tx.clone(),
         );
-        sleep_timer_platform::power_events::spawn(tx, ui_tx.clone());
 
         // Pipe IPC server: CLI verbs and second-instance handoffs land in
         // the same UiCmd queue as tray and hotkeys. Each arrival pokes a
@@ -184,6 +200,8 @@ impl SleepTimerApp {
             settings,
             timer,
             events_rx: rx,
+            events_tx: poke,
+            media_watch: None,
             ui_rx,
             suspend_expected_by: None,
         };
@@ -250,6 +268,12 @@ impl SleepTimerApp {
                 }
                 Effect::NotifyPlanMissed => {
                     self.status = "Missed timer".to_owned();
+                    sleep_timer_platform::toast::show_with_abort(
+                        "A timer was missed",
+                        "The deadline passed while this PC was off or asleep. \
+                         Open Sleep Timer to run it now or dismiss.",
+                        || {},
+                    );
                 }
                 Effect::NotifyFired(action) => {
                     self.status = format!("{} triggered", action.label());
@@ -280,12 +304,25 @@ impl SleepTimerApp {
             Ok(()) => match action {
                 Action::Shutdown | Action::Restart => {
                     // OS grace: InitiateSystemShutdownExW gave us a 60s
-                    // abortable window. Keep Cancel armed.
+                    // abortable window. Keep Cancel armed, and put an
+                    // Abort toast in Action Center for when the window
+                    // is buried under a fullscreen app.
                     self.os_grace_until = Some(std::time::Instant::now() + Duration::from_secs(60));
                     self.os_grace_label = action.label().to_owned();
                     self.status = format!("{} queued · Cancel aborts (60s)", action.label());
                     self.ctx
                         .send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    let ctx = self.ctx.clone();
+                    sleep_timer_platform::toast::show_with_abort(
+                        &format!("{} queued", action.label()),
+                        "The PC will power down in 60 seconds. Click Abort \
+                         (or Cancel in the app) to stop it.",
+                        move || {
+                            // WinRT thread: route through the UiCmd queue.
+                            ctx.request_repaint();
+                            GRACE_ABORT.store(true, std::sync::atomic::Ordering::SeqCst);
+                        },
+                    );
                 }
                 Action::Sleep | Action::Hibernate => {
                     // The suspend IS the confirmation — but it must
@@ -355,9 +392,30 @@ impl SleepTimerApp {
                     return;
                 }
             },
-        };
+            Mode::MediaEnd => {
+                // Deadline is whatever the media watcher decides; the hard
+                // cap bounds the wait. The plan's unbiased deadline is the
+                // cap; the watcher fires earlier when the track ends.
+                let clock = WinClock;
+                Plan::after(clock.mono_ms() + MEDIA_CAP_MS, action)
+            }
+        }
+        .with_policy(self.missed_policy_for());
         let summary = self.confirm_summary(&plan);
         self.modal = Modal::Confirm { plan, summary };
+    }
+
+    /// What a resume does when the deadline passed while suspended.
+    /// The user picks in Options; FireLate is gated to non-destructive
+    /// actions — a shutdown the instant the lid opens is a bug, not a
+    /// feature, so destructive actions always fall back to NotifyOnly.
+    fn missed_policy_for(&self) -> sleep_timer_core::MissedPolicy {
+        match self.settings.missed_policy {
+            sleep_timer_core::MissedPolicy::FireLate if self.action.irreversible_at_execute() => {
+                sleep_timer_core::MissedPolicy::NotifyOnly
+            }
+            other => other,
+        }
     }
 
     fn confirm_summary(&self, plan: &Plan) -> String {
@@ -369,6 +427,9 @@ impl SleepTimerApp {
                 when_label(epoch_ms, clock.wall_ms()),
                 format_hms((epoch_ms - clock.wall_ms()).div_euclid(1000).max(0)),
             ),
+            Kind::After { .. } if self.mode == Mode::MediaEnd => {
+                format!("Your PC will {verb} when the current media ends (within 6h).")
+            }
             Kind::After { .. } => format!(
                 "Your PC will {verb} in {}.",
                 format_hms(plan.remaining_ms(&clock) / 1000),
@@ -394,6 +455,15 @@ impl SleepTimerApp {
         if self.settings.prevent_sleep_while_waiting {
             sleep_timer_platform::power::keep_awake(true);
         }
+        // Media-end watcher: fires TimerFired early when the track ends.
+        if self.mode == Mode::MediaEnd {
+            let tx = self.events_tx.clone();
+            if let Some(handle) =
+                sleep_timer_platform::media::spawn(6 * 3600, 90, { move |event| tx.send(event) })
+            {
+                self.media_watch = Some(handle);
+            }
+        }
         audit::log(
             "armed",
             &format!("{:?}", self.core.plan().map(|p| p.action)),
@@ -410,6 +480,7 @@ impl SleepTimerApp {
 
     fn cancel(&mut self) {
         let in_os_grace = self.os_grace_until.is_some();
+        self.kill_media_watch();
         if in_os_grace {
             if sleep_timer_platform::power::abort_shutdown() {
                 audit::log("os_abort", "");
@@ -434,6 +505,14 @@ impl SleepTimerApp {
         if let Some((fader, snapshot)) = self.fade.take() {
             fader.cancel_and_restore(snapshot);
             audit::log("fade_restore", "");
+        }
+    }
+
+    /// Stop the media-end watcher (it emits into the queue; the core is
+    /// Idle by then, so a stray TimerFired is a harmless no-op).
+    fn kill_media_watch(&mut self) {
+        if self.media_watch.take().is_some() {
+            audit::log("media_watch_stopped", "");
         }
     }
 
@@ -621,6 +700,12 @@ impl SleepTimerApp {
                 }
             }
             State::Idle => match self.mode {
+                Mode::MediaEnd => Hero {
+                    text: "LIVE".into(),
+                    color: theme::FG,
+                    sub: format!("{} when media ends (cap 6h)", self.action.verb()),
+                    sub_color: theme::FG_MUTED,
+                },
                 Mode::Schedule => match self.schedule_input() {
                     Some(epoch_ms) => Hero {
                         text: format_hms((epoch_ms - clock.wall_ms()) / 1000),
@@ -702,11 +787,17 @@ impl SleepTimerApp {
             }
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
-                let width = (ui.available_width() - 6.0) / 2.0;
+                let media_on = self.settings.media_end_trigger;
+                let count = if media_on { 3.0 } else { 2.0 };
+                let width = (ui.available_width() - 6.0 * (count - 1.0)) / count;
                 for (mode, label) in [
                     (Mode::Countdown, "Countdown"),
                     (Mode::Schedule, "At clock time"),
+                    (Mode::MediaEnd, "When media ends"),
                 ] {
+                    if mode == Mode::MediaEnd && !media_on {
+                        continue;
+                    }
                     let selected = self.mode == mode;
                     let mut text = RichText::new(label).size(12.0);
                     text = if selected {
@@ -749,6 +840,16 @@ impl SleepTimerApp {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             match self.mode {
+                Mode::MediaEnd => {
+                    ui.label(
+                        RichText::new(
+                            "Waits for the current media to end (SMTC), \
+                             with a 90s audio-idle fallback and a 6h cap.",
+                        )
+                        .size(10.0)
+                        .color(theme::FG_DIM),
+                    );
+                }
                 Mode::Countdown => {
                     let width = (ui.available_width() - 12.0) / 3.0;
                     let fields: [(&mut String, &str); 3] = [
@@ -784,7 +885,11 @@ impl SleepTimerApp {
         let count = match self.mode {
             Mode::Countdown => PRESETS.len(),
             Mode::Schedule => QUICK_TIMES.len(),
+            Mode::MediaEnd => 0,
         };
+        if count == 0 {
+            return;
+        }
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             let width = (ui.available_width() - 4.0 * (count as f32 - 1.0)) / count as f32;
@@ -822,6 +927,7 @@ impl SleepTimerApp {
                         }
                     }
                 }
+                Mode::MediaEnd => {}
             }
         });
     }
@@ -1011,6 +1117,11 @@ impl SleepTimerApp {
             self.update_idle_status();
         }
 
+        // Toast Abort clicked: same path as the in-app Cancel.
+        if GRACE_ABORT.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            self.cancel();
+        }
+
         // Beep schedule while armed.
         if self.core.state() == State::Armed && self.settings.sound_enabled {
             let clock = WinClock;
@@ -1165,6 +1276,12 @@ impl SleepTimerApp {
                 &mut self.settings.force_close_apps,
             );
             changed |= toggle(ui, "Warning sounds", &mut self.settings.sound_enabled);
+            changed |= toggle(
+                ui,
+                "\"When media ends\" trigger (SMTC + audio idle, 6h cap)",
+                &mut self.settings.media_end_trigger,
+            );
+            changed |= policy_toggle(ui, &mut self.settings.missed_policy);
             changed |= fade_toggle(ui, &mut self.settings.fade_minutes);
             ui.add_space(8.0);
             ui.label(
@@ -1351,18 +1468,21 @@ struct Hero {
 
 /// Event channel whose senders poke an egui repaint after each send, so
 /// core events wake an idle app (no update pass runs without a repaint).
-fn poke_channel(
+struct PokeChannel {
+    sender: std::sync::mpsc::Sender<Event>,
     ctx: egui::Context,
-) -> (
-    impl Fn(Event) + Send + Clone + 'static,
-    std::sync::mpsc::Receiver<Event>,
-) {
+}
+
+impl PokeChannel {
+    fn send(&self, event: Event) {
+        let _ = self.sender.send(event);
+        self.ctx.request_repaint();
+    }
+}
+
+fn poke_channel(ctx: egui::Context) -> (PokeChannel, std::sync::mpsc::Receiver<Event>) {
     let (tx, rx) = std::sync::mpsc::channel::<Event>();
-    let sender = move |event: Event| {
-        let _ = tx.send(event);
-        ctx.request_repaint();
-    };
-    (sender, rx)
+    (PokeChannel { sender: tx, ctx }, rx)
 }
 
 /// Apply one event through the core, running any effects the caller hasn't
@@ -1444,6 +1564,25 @@ fn fade_toggle(ui: &mut Ui, value: &mut u32) -> bool {
             };
             if ui.selectable_label(*value == minutes, label).clicked() {
                 *value = minutes;
+            }
+        }
+    });
+    before != *value
+}
+
+/// Missed-policy picker: what a resume does when the deadline passed
+/// while suspended. FireLate is gated per-action at arm time.
+fn policy_toggle(ui: &mut Ui, value: &mut sleep_timer_core::MissedPolicy) -> bool {
+    let before = *value;
+    ui.horizontal(|ui| {
+        ui.label("If missed while asleep:");
+        for (policy, label) in [
+            (sleep_timer_core::MissedPolicy::NotifyOnly, "Notify"),
+            (sleep_timer_core::MissedPolicy::FireLate, "Fire late (≤30m)"),
+            (sleep_timer_core::MissedPolicy::Cancel, "Cancel"),
+        ] {
+            if ui.selectable_label(*value == policy, label).clicked() {
+                *value = policy;
             }
         }
     });

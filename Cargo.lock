@@ -2798,6 +2798,8 @@ dependencies = [
  "serde_json",
  "sleep-timer-core",
  "windows",
+ "windows-collections",
+ "windows-future",
 ]
 
 [[package]]
@@ -2805,6 +2807,7 @@ name = "sleep-timer-shell"
 version = "3.0.0"
 dependencies = [
  "eframe",
+ "embed-resource",
  "sleep-timer-core",
  "sleep-timer-platform",
  "tray-icon",

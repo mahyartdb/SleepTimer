@@ -39,6 +39,10 @@ pub struct Settings {
     /// 10%. 0 = off. Volume restores on cancel/extend.
     #[serde(default = "default_fade")]
     pub fade_minutes: u32,
+    /// "When media ends" trigger: fire when the SMTC track ends (with
+    /// audio-idle fallback). Cap at 6 hours so it always terminates.
+    #[serde(default)]
+    pub media_end_trigger: bool,
     #[serde(default)]
     pub window_pos: Option<[f32; 2]>,
 }
@@ -76,6 +80,7 @@ impl Default for Settings {
             missed_policy: MissedPolicy::default(),
             battery_hibernate_below: 0,
             fade_minutes: 0,
+            media_end_trigger: false,
             window_pos: None,
         }
     }
