@@ -2783,7 +2783,7 @@ checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 
 [[package]]
 name = "sleep-timer-core"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -2791,7 +2791,7 @@ dependencies = [
 
 [[package]]
 name = "sleep-timer-platform"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "embed-resource",
  "serde",
@@ -2804,7 +2804,7 @@ dependencies = [
 
 [[package]]
 name = "sleep-timer-shell"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "eframe",
  "embed-resource",

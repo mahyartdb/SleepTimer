@@ -11,7 +11,7 @@ Set a countdown or a clock time, then walk away. Sleep Timer shuts down, restart
 **Windows** (one line, downloads + launches):
 
 ```powershell
-irm https://github.com/mahyartdb/SleepTimer/releases/download/v3.0.0/SleepTimer.exe -OutFile "$env:LOCALAPPDATA\SleepTimer\SleepTimer.exe"; Start-Process "$env:LOCALAPPDATA\SleepTimer\SleepTimer.exe"
+irm https://github.com/mahyartdb/SleepTimer/releases/download/v3.1.0/SleepTimer.exe -OutFile "$env:LOCALAPPDATA\SleepTimer\SleepTimer.exe"; Start-Process "$env:LOCALAPPDATA\SleepTimer\SleepTimer.exe"
 ```
 
 **From source on Windows:**
