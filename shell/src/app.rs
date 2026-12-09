@@ -458,9 +458,8 @@ impl SleepTimerApp {
         // Media-end watcher: fires TimerFired early when the track ends.
         if self.mode == Mode::MediaEnd {
             let tx = self.events_tx.clone();
-            if let Some(handle) =
-                sleep_timer_platform::media::spawn(6 * 3600, 90, { move |event| tx.send(event) })
-            {
+            let emit = move |event| tx.send(event);
+            if let Some(handle) = sleep_timer_platform::media::spawn(6 * 3600, 90, emit) {
                 self.media_watch = Some(handle);
             }
         }
