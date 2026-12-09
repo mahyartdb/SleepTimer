@@ -6,13 +6,25 @@ Set a countdown or a clock time, then walk away. Sleep Timer shuts down, restart
 **OS:** Windows 10 or 11
 **Language:** pure Rust (no Python, no interpreter, one 4.5 MB exe)
 
-## Run from source
+## Install
 
-```bat
-cargo run --release -p sleep-timer-shell
+**Windows** (one line, downloads + launches):
+
+```powershell
+irm https://github.com/mahyartdb/SleepTimer/releases/download/v3.0.0/SleepTimer.exe -OutFile "$env:LOCALAPPDATA\SleepTimer\SleepTimer.exe"; Start-Process "$env:LOCALAPPDATA\SleepTimer\SleepTimer.exe"
 ```
 
-The binary lands at `target\release\SleepTimer.exe`; copy that one file anywhere.
+**From source on Windows:**
+
+```bat
+cargo install --path shell --locked
+```
+
+**Linux / macOS**: the GUI and power actions are Windows-only (`InitiateSystemShutdownExW`, `SetSuspendState`, tray via `Shell_NotifyIcon`). The `core` crate is pure Rust and builds anywhere:
+
+```sh
+cargo test -p sleep-timer-core
+```
 
 ## Behavior checks
 
