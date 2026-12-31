@@ -4,7 +4,7 @@
 
 use std::time::Duration;
 
-use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
+use windows::Win32::Media::Audio::Endpoints::{IAudioEndpointVolume, IAudioMeterInformation};
 use windows::Win32::Media::Audio::{IMMDeviceEnumerator, eMultimedia, eRender};
 use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
@@ -93,9 +93,24 @@ fn fade_ramp(stop: &std::sync::atomic::AtomicBool, duration_ms: i64, target: f32
     }
 }
 
+/// Peak level (0.0..1.0) of the default render endpoint, for audio-idle
+/// detection without SMTC. None when there is no device or meter.
+pub fn master_peak() -> Option<f32> {
+    ensure_com();
+    unsafe {
+        let enumerator: IMMDeviceEnumerator =
+            CoCreateInstance(&CLSID_MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+        let device = enumerator
+            .GetDefaultAudioEndpoint(eRender, eMultimedia)
+            .ok()?;
+        let meter: IAudioMeterInformation = device.Activate(CLSCTX_ALL, None).ok()?;
+        meter.GetPeakValue().ok()
+    }
+}
+
 /// CoInitializeEx is per-thread and idempotent (returns RPC_E_CHANGED_MODE
 /// or S_FALSE on repeat, both harmless here). Call it before any COM use.
-fn ensure_com() {
+pub(crate) fn ensure_com() {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }

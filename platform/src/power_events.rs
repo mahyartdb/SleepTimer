@@ -80,7 +80,8 @@ unsafe fn run_message_loop(emit: impl Fn(Event) + Send + 'static, ui: Sender<UiC
             })
         });
 
-        // Message-only window: HWND_MESSAGE parent, invisible, no taskbar.
+        // Hidden top-level window: HWND_MESSAGE windows do not receive
+        // broadcast power/session messages, so the parent stays None.
         let hwnd = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             class_name,
@@ -180,11 +181,13 @@ unsafe extern "system" fn wnd_proc(
             }
             WM_QUERYENDSESSION => LRESULT(1), // may end; core never fires during teardown
             WM_ENDSESSION => {
-                STATE.with(|s| {
-                    if let Some(l) = s.borrow().as_ref() {
-                        (l.tx_events)(Event::SessionEnding);
-                    }
-                });
+                if endsession_confirmed(wparam) {
+                    STATE.with(|s| {
+                        if let Some(l) = s.borrow().as_ref() {
+                            (l.tx_events)(Event::SessionEnding);
+                        }
+                    });
+                }
                 LRESULT(0)
             }
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -198,4 +201,22 @@ fn is_ours(hwnd: HWND) -> bool {
     let mut pid = 0u32;
     unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
     pid == unsafe { GetCurrentProcessId() }
+}
+
+/// WM_ENDSESSION wParam is TRUE only when the session is really ending;
+/// a FALSE message means the shutdown was cancelled and must not cancel
+/// a running timer.
+fn endsession_confirmed(wparam: WPARAM) -> bool {
+    wparam.0 != 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancelled_shutdown_does_not_cancel_the_timer() {
+        assert!(!endsession_confirmed(WPARAM(0)));
+        assert!(endsession_confirmed(WPARAM(1)));
+    }
 }

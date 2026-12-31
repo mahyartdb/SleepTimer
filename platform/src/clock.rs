@@ -41,6 +41,16 @@ pub struct LocalParts {
     pub weekday: &'static str,
 }
 
+/// Days since 1970-01-01 for a proleptic Gregorian calendar date.
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let year = year - if month <= 2 { 1 } else { 0 };
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let yoe = year - era * 400;
+    let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
 /// Split a UTC epoch-ms value into local-time display parts using the OS
 /// time zone database.
 pub fn local_parts(epoch_ms: i64) -> LocalParts {
@@ -53,12 +63,15 @@ pub fn local_parts(epoch_ms: i64) -> LocalParts {
         let mut local = SYSTEMTIME::default();
         let ok = SystemTimeToTzSpecificLocalTime(Some(&tz), &utc_st, &mut local).is_ok();
 
-        let days = epoch_ms.div_euclid(86_400_000);
         let shown = if ok { &local } else { &utc_st };
         LocalParts {
             hour: shown.wHour as u32,
             minute: shown.wMinute as u32,
-            days_since_epoch: days,
+            days_since_epoch: days_from_civil(
+                shown.wYear as i64,
+                shown.wMonth as i64,
+                shown.wDay as i64,
+            ),
             weekday: weekday_name(shown.wDayOfWeek),
         }
     }
@@ -140,4 +153,39 @@ impl Clock for WinClock {
 /// authority — but useful in forensic lines ("was the machine asleep?").
 pub fn biased_tick_ms() -> i64 {
     unsafe { windows::Win32::System::SystemInformation::GetTickCount64() as i64 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn days_from_civil_matches_known_dates() {
+        assert_eq!(days_from_civil(1970, 1, 1), 0);
+        assert_eq!(days_from_civil(1969, 12, 31), -1);
+        assert_eq!(days_from_civil(2000, 1, 1), 10_957);
+        assert_eq!(days_from_civil(2024, 2, 29), 19_782);
+        assert_eq!(days_from_civil(2026, 12, 31), 20_818);
+    }
+
+    #[test]
+    fn local_parts_day_agrees_with_local_weekday() {
+        for epoch in [0, 1_704_142_800_000, 1_770_000_000_000, 2_524_608_000_000] {
+            let p = local_parts(epoch);
+            let weekday = match p.weekday {
+                "Sun" => 0,
+                "Mon" => 1,
+                "Tue" => 2,
+                "Wed" => 3,
+                "Thu" => 4,
+                "Fri" => 5,
+                _ => 6,
+            };
+            assert_eq!(
+                (p.days_since_epoch + 4).rem_euclid(7),
+                weekday,
+                "local day {epoch} must match local weekday"
+            );
+        }
+    }
 }

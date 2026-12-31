@@ -101,6 +101,9 @@ pub struct Plan {
     pub missed_policy: MissedPolicy,
     /// Total duration requested, for the progress bar. 0 for At plans.
     pub total_ms: i64,
+    /// True when the plan's After deadline is the media-end hard cap.
+    #[serde(default)]
+    pub media_end: bool,
 }
 
 impl Plan {
@@ -110,20 +113,29 @@ impl Plan {
             action,
             missed_policy: MissedPolicy::default(),
             total_ms: 0,
+            media_end: false,
         }
     }
 
-    pub fn after(mono_deadline_ms: i64, action: Action) -> Self {
+    pub fn after(now_mono_ms: i64, duration_ms: i64, action: Action) -> Self {
         Self {
-            kind: Kind::After { mono_deadline_ms },
+            kind: Kind::After {
+                mono_deadline_ms: now_mono_ms.saturating_add(duration_ms),
+            },
             action,
             missed_policy: MissedPolicy::default(),
-            total_ms: mono_deadline_ms,
+            total_ms: duration_ms,
+            media_end: false,
         }
     }
 
     pub fn with_policy(mut self, policy: MissedPolicy) -> Self {
         self.missed_policy = policy;
+        self
+    }
+
+    pub fn with_media_end(mut self) -> Self {
+        self.media_end = true;
         self
     }
 

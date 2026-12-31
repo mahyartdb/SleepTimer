@@ -32,11 +32,11 @@ cargo test -p sleep-timer-core
 cargo test --workspace
 ```
 
-22 core tests cover the state machine without touching Windows: suspend across deadlines, missed-timer policies, boot-loop guard, pause/resume in both clock domains, DST-safe journal reconcile.
+36 core tests cover the state machine without touching Windows: suspend across deadlines, missed-timer policies, boot-loop guard, cross-boot journal guard, pause/resume in both clock domains, DST-safe journal reconcile, early/stale timer rejection, grace countdown, media-ended trigger. Platform unit tests cover pipe IPC, local-date conversion, persistence writes, timer wakeups, battery parsing, and session-end handling.
 
 ## Features
 
-- **Countdown** (HH:MM:SS, max 99:59:59) with presets, and **clock-time mode** (next occurrence of HH:MM, tomorrow if passed, DST gaps roll forward)
+- **Countdown** (HH:MM:SS, max 99:59:59) with presets, **clock-time mode** (next occurrence of HH:MM, tomorrow if passed, DST gaps roll forward), and **when media ends** (Windows media-session timeline, 90s audio-idle fallback, 6h hard cap)
 - **Actions:** shut down, restart, sleep, hibernate, lock screen
 - **Pause / resume** (unbiased-uptime re-anchored) and **+5 min extend**
 - **Warning beeps** in the last 60s at 60/30/10/5/4/3/2/1
@@ -70,7 +70,7 @@ Three crates:
 
 ### The timer never dies with the UI
 
-The deadline lives in a kernel-adjacent thread polling `QueryUnbiasedInterruptTime`, not in egui repaints. A GPU reset, modal loop, or frozen window cannot move it.
+The deadline lives in a dedicated platform thread that blocks on a condition variable until the deadline (rechecking the clock periodically for wall-clock steps), not in egui repaints. A GPU reset, modal loop, or frozen window cannot move it.
 
 ### Two clocks, two meanings
 
@@ -79,14 +79,14 @@ The deadline lives in a kernel-adjacent thread polling `QueryUnbiasedInterruptTi
 
 ### Persistence that assumes the worst
 
-- `state.json` journal written at **every** state transition, temp+rename with AV-scanner retries, `%LOCALAPPDATA%\SleepTimer3` (never OneDrive-redirected). A corrupt journal backs itself up and resets clean rather than crash-looping.
+- `state.json` journal written at **every** state transition, temp file + fsync + rename with AV-scanner retries, `%LOCALAPPDATA%\SleepTimer3` (never OneDrive-redirected). A corrupt journal backs itself up and resets clean rather than crash-looping.
 - **Consume-before-execute**: the journal is marked consumed *before* the OS call. Combined with Fast Startup + autostart, this is the guard against the infinite reboot loop.
 - **Missed timers** are classified: armed-past-deadline leftovers become a "Run now / Dismiss" prompt (NotifyOnly default — firing a shutdown the instant the lid opens is a bug, not a feature). FireLate and Cancel policies opt-in per settings.
 - `audit.jsonl` forensic log with epoch + tick64 per line: "why did my PC shut down at 3am" has an answer.
 
 ### Power actions, the hard way (on purpose)
 
-Sleep/hibernate call `SetSuspendState` directly — never `rundll32 powrprof.dll,SetSuspendState`, which mis-parses arguments and hibernates when hibernation is enabled. Lock calls `LockWorkStation` — never `rundll32 user32.dll,LockWorkStation`, which trips EDR heuristics. Shutdown/restart use `InitiateSystemShutdownExW` with `SeShutdownPrivilege` enabled explicitly; abortable for the full 60s window.
+Sleep/hibernate call `SetSuspendState` directly — never `rundll32 powrprof.dll,SetSuspendState`, which mis-parses arguments and hibernates when hibernation is enabled. Lock calls `LockWorkStation` — never `rundll32 user32.dll,LockWorkStation`, which trips EDR heuristics. Shutdown/restart use `InitiateSystemShutdownExW` with a planned-maintenance reason code and `SeShutdownPrivilege` enabled explicitly (as `SetSuspendState` also requires); shutdown/restart stay abortable for the full 60s window. Named-pipe IPC is opened INBOUND, rejects remote clients, and restricts its DACL to the current user SID and LocalSystem.
 
 Sleep-refusal detection: if Windows accepts the sleep call but no suspend arrives within 5 seconds (a driver veto, an Away-Mode app), the timer stands down and says so instead of lying.
 
@@ -98,7 +98,7 @@ Sleep-refusal detection: if Windows accepts the sleep call but no suspend arrive
 | Monotonic clock pauses during S3/S4 | Dual-clock design: At plans use wall epoch, After plans use unbiased uptime |
 | Timer fires instantly after long hibernate (v1 bug) | Unbiased-uptime deadlines pause across suspend |
 | Fast Startup + autostart re-fires missed shutdown forever | Consume-before-execute journal ordering |
-| Saved action disappears (hibernate disabled) | Falls back to sleep, never silently to a destructive action |
+| Saved action disappears (hibernate disabled) | Blocked at start with a clear alert; never silently switches action |
 | `shutdown /a` exit codes unreliable across builds | `InitiateSystemShutdownExW` + `AbortSystemShutdownW` API calls, no text parsing |
 | Spring-forward DST gap | Next-occurrence round-trips through the OS timezone database; non-existent hours roll forward |
 | NTP clock step mid-timer | `WM_TIMECHANGE` re-checks wall deadlines against the missed policy |
@@ -113,8 +113,8 @@ Sleep-refusal detection: if Windows accepts the sleep call but no suspend arrive
 ## Project layout
 
 ```
-core/     plan, reducer, journal, settings (+22 tests, no Windows)
-platform/ clock, timer thread, power, power events, audio fade,
+core/     plan, reducer, journal, settings (+36 tests, no Windows)
+platform/ clock, timer thread, power, power events, audio fade, media watch,
           ipc, persistence, audit, migration, single instance
 shell/    egui app, theme, tray, dialogs
 Old-Sleeptimer/   v1 (Python/Tkinter) + v2 (egui prototype), kept for reference
@@ -137,7 +137,8 @@ No cloud, no accounts, no telemetry, no admin required.
 - After-plan timing on Modern Standby (S0) counts S0ix as awake time; drift there matches what the user perceives.
 - Force-close (`/f` semantics via `bForceAppsClosed`) means Windows will not wait for unsaved work. Off is safer and default.
 - `SleepTimer.exe quit` on a timer that's mid-grace shows a confirmation in the GUI, by design.
-- Toast notifications and smart triggers ("when media ends", "when process exits") are planned for P2; the event vocabulary already reserves them.
+- "When media ends" uses SMTC when available and falls back to render-endpoint peak silence; media apps that expose neither (or play through exclusive-mode audio with no meter) may only stop the timer at the 6h cap.
+- Toast notifications and process-exit triggers are planned for P2.
 
 ## License
 

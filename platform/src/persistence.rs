@@ -63,24 +63,47 @@ fn read_json<T: DeserializeOwned>(path: &Path) -> Option<T> {
     serde_json::from_str(&text).ok()
 }
 
-/// temp + rename, retrying a few times for AV-locked files, then falling
-/// back to a direct write. Failure keeps the in-memory state authoritative.
+/// temp + fsync + rename, retrying a few times for AV-locked files. If
+/// the rename never lands the old file stays intact and the in-memory
+/// state remains authoritative; the next transition retries.
 fn write_atomic(path: &Path, text: &str) {
+    use std::io::Write;
     let Some(dir) = path.parent() else { return };
     if fs::create_dir_all(dir).is_err() {
         return;
     }
     let tmp = path.with_extension("tmp");
-    if fs::write(&tmp, text).is_err() {
+    let Ok(mut file) = fs::File::create(&tmp) else {
+        return;
+    };
+    if file.write_all(text.as_bytes()).is_err() || file.sync_all().is_err() {
         return;
     }
-    for _ in 0..3 {
+    drop(file);
+    for _ in 0..5 {
         if fs::rename(&tmp, path).is_ok() {
             return;
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    // Last resort: the rename lost, overwrite in place.
-    let _ = fs::copy(&tmp, path);
     let _ = fs::remove_file(&tmp);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn atomic_write_replaces_content_and_leaves_no_temp_file() {
+        let dir = std::env::temp_dir().join(format!("sleep-timer-persist-{}", std::process::id()));
+        let path = dir.join("state.json");
+        write_atomic(&path, r#"{"phase":"armed"}"#);
+        write_atomic(&path, r#"{"phase":"consumed"}"#);
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            r#"{"phase":"consumed"}"#
+        );
+        assert!(!path.with_extension("tmp").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

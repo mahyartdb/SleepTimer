@@ -11,7 +11,8 @@ use windows::Win32::Security::{
 use windows::Win32::System::Power::SetSuspendState;
 use windows::Win32::System::Shutdown::LockWorkStation;
 use windows::Win32::System::Shutdown::{
-    AbortSystemShutdownW, InitiateSystemShutdownExW, SHTDN_REASON_NONE,
+    AbortSystemShutdownW, InitiateSystemShutdownExW, SHTDN_REASON_FLAG_PLANNED,
+    SHTDN_REASON_MAJOR_APPLICATION, SHTDN_REASON_MINOR_MAINTENANCE,
 };
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::core::{HSTRING, PCWSTR};
@@ -57,9 +58,12 @@ pub fn battery_state() -> Option<BatteryState> {
     if unsafe { GetSystemPowerStatus(&mut status) }.is_err() {
         return None;
     }
-    // BatteryFlag 128 = no system battery; the clamped percent already
-    // saturates there, so treat "unknown" as desktop.
-    if status.BatteryFlag == 128 {
+    parse_battery(status)
+}
+
+fn parse_battery(status: windows::Win32::System::Power::SYSTEM_POWER_STATUS) -> Option<BatteryState> {
+    // BatteryFlag bit 128 = no system battery; 255 = unknown state.
+    if status.BatteryFlag & 128 != 0 || status.BatteryLifePercent == 255 {
         return None;
     }
     Some(BatteryState {
@@ -118,9 +122,10 @@ fn enable_shutdown_privilege() -> Result<(), String> {
             }],
         };
         let result = AdjustTokenPrivileges(token, false, Some(&tp), 0, None, None);
+        let last_error = GetLastError();
         let _ = windows::Win32::Foundation::CloseHandle(token);
         result.map_err(|e| format!("AdjustTokenPrivileges failed: {e}"))?;
-        if GetLastError().0 == ERROR_NOT_ALL_ASSIGNED {
+        if last_error.0 == ERROR_NOT_ALL_ASSIGNED {
             return Err("Shutdown privilege not held by this account.".into());
         }
         Ok(())
@@ -148,12 +153,16 @@ pub fn execute(action: Action, force: bool) -> Result<(), String> {
                     OS_GRACE_SECONDS,
                     force,
                     action == Action::Restart,
-                    SHTDN_REASON_NONE,
+                    SHTDN_REASON_MAJOR_APPLICATION
+                        | SHTDN_REASON_MINOR_MAINTENANCE
+                        | SHTDN_REASON_FLAG_PLANNED,
                 )
             }
             .map_err(|e| format!("Shutdown request failed: {e}"))
         }
         Action::Sleep => {
+            // SetSuspendState requires SE_SHUTDOWN_NAME per its docs.
+            enable_shutdown_privilege()?;
             // The real API, never rundll32: that mis-parses args and
             // hibernates when hibernate is enabled (v1 research).
             if unsafe { SetSuspendState(false, true, false) } {
@@ -167,6 +176,7 @@ pub fn execute(action: Action, force: bool) -> Result<(), String> {
             }
         }
         Action::Hibernate => {
+            enable_shutdown_privilege()?;
             if unsafe { SetSuspendState(true, true, false) } {
                 Ok(())
             } else {
@@ -183,4 +193,32 @@ pub fn execute(action: Action, force: bool) -> Result<(), String> {
 /// pending, which is success for our purposes.
 pub fn abort_shutdown() -> bool {
     unsafe { AbortSystemShutdownW(PCWSTR::null()) }.is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::System::Power::SYSTEM_POWER_STATUS;
+
+    fn status(ac: u8, flag: u8, percent: u8) -> SYSTEM_POWER_STATUS {
+        SYSTEM_POWER_STATUS {
+            ACLineStatus: ac,
+            BatteryFlag: flag,
+            BatteryLifePercent: percent,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn unknown_or_missing_battery_is_none() {
+        assert!(parse_battery(status(0, 128, 50)).is_none());
+        assert!(parse_battery(status(0, 128 | 8, 50)).is_none());
+        assert!(parse_battery(status(1, 1, 255)).is_none());
+        let b = parse_battery(status(0, 1, 40)).unwrap();
+        assert!(!b.on_ac);
+        assert_eq!(b.percent, 40);
+        let b = parse_battery(status(1, 8, 80)).unwrap();
+        assert!(b.on_ac);
+        assert_eq!(b.percent, 80);
+    }
 }

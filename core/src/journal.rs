@@ -37,6 +37,13 @@ pub struct Journal {
     /// past deadline = crash or power death, not a clean end.
     #[serde(default)]
     pub last_clean_session_end_epoch_ms: Option<i64>,
+    /// Unbiased uptime (ms) when this journal was written. Uptime only
+    /// grows within a boot and resets to zero on a real reboot, so an
+    /// After deadline is trustworthy only if `clock.mono_ms()` is still
+    /// at or past this value. None in legacy journals: trusted for At
+    /// plans only.
+    #[serde(default)]
+    pub uptime_at_write_ms: Option<i64>,
 }
 
 impl Journal {
@@ -50,6 +57,7 @@ impl Journal {
             last_clean_session_end_epoch_ms: prev
                 .map(|j| j.last_clean_session_end_epoch_ms)
                 .unwrap_or(None),
+            uptime_at_write_ms: None,
         }
     }
 }

@@ -26,6 +26,8 @@ pub enum Event {
     ResumeTimer,
     /// The platform timer thread says the deadline arrived.
     TimerFired,
+    /// The media-end watcher saw playback finish before the cap deadline.
+    MediaEnded,
     /// Platform observed suspend begin.
     SuspendBegin,
     /// Platform observed resume; `slept_ms` is how long wall time advanced
@@ -51,6 +53,8 @@ pub enum Event {
     BatteryLow {
         percent: u8,
     },
+    /// Add time to an armed or paused timer (e.g. +5 min).
+    Extend(i64),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -88,7 +92,7 @@ pub struct Snapshot {
 }
 
 /// Commands the platform must carry out, produced by transitions.
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Effect {
     /// Journal must be committed BEFORE the platform arms its timer thread.
     PersistJournal,
@@ -153,12 +157,21 @@ impl Core {
     pub fn snapshot(&self, clock: &impl Clock) -> Snapshot {
         let (remaining_secs, total_secs, progress) = match (&self.plan, self.state) {
             (Some(plan), State::Grace) => {
-                let grace = plan.action.local_grace_ms();
-                let left = (grace + 999) / 1000;
+                let left_ms = self
+                    .journal
+                    .as_ref()
+                    .map(|j| (j.deadline - clock.wall_ms()).max(0))
+                    .unwrap_or_else(|| plan.action.local_grace_ms());
+                let left = (left_ms + 999) / 1000;
                 (left, left, 1.0)
             }
             (Some(plan), State::Armed | State::Paused) => {
-                let left = plan.remaining_secs(clock);
+                // Paused: the frozen time left, not deadline-minus-now
+                // (which would keep draining while the process is dead).
+                let left_ms = self
+                    .paused_left_ms
+                    .unwrap_or_else(|| plan.remaining_ms(clock));
+                let left = (left_ms + 999) / 1000;
                 let total = (plan.total_ms / 1000).max(1);
                 let prog = if self.paused_left_ms.is_some() {
                     1.0 - left as f32 / total as f32
@@ -198,13 +211,14 @@ impl Core {
     /// Apply one event. Returns the effects in order; platform executes
     /// them left to right.
     pub fn handle(&mut self, clock: &impl Clock, event: Event) -> Vec<Effect> {
-        match event {
+        let effects = match event {
             Event::Arm(plan) => self.arm(clock, plan),
             Event::Cancel => self.cancel(false),
             Event::SessionEnding => self.cancel(true),
             Event::Pause => self.pause(clock),
             Event::ResumeTimer => self.resume(clock),
             Event::TimerFired => self.timer_fired(clock),
+            Event::MediaEnded => self.media_ended(clock),
             Event::SuspendBegin => self.suspend_begin(),
             Event::SuspendEnd { slept_ms } => self.suspend_end(clock, slept_ms),
             Event::TimeChanged => self.time_changed(clock),
@@ -213,7 +227,14 @@ impl Core {
             Event::ActionFailed(msg) => self.action_failed(msg),
             Event::LaunchReconcile(journal) => self.launch_reconcile(clock, journal),
             Event::BatteryLow { .. } => self.battery_low(),
+            Event::Extend(ms) => self.extend(clock, ms),
+        };
+        if effects.contains(&Effect::PersistJournal)
+            && let Some(j) = &mut self.journal
+        {
+            j.uptime_at_write_ms = Some(clock.mono_ms());
         }
+        effects
     }
 
     fn arm(&mut self, clock: &impl Clock, plan: Plan) -> Vec<Effect> {
@@ -249,6 +270,7 @@ impl Core {
                 .journal
                 .as_ref()
                 .and_then(|j| j.last_clean_session_end_epoch_ms),
+            uptime_at_write_ms: None,
         });
         let is_wall = matches!(plan.kind, Kind::At { .. });
         vec![
@@ -316,6 +338,15 @@ impl Core {
         }
         self.state = State::Armed;
         let is_wall = matches!(plan.kind, Kind::At { .. });
+        if let Some(plan) = self.plan
+            && let Some(j) = &mut self.journal
+        {
+            j.phase = Phase::Armed;
+            j.deadline = deadline;
+            // The journal's plan copy must track the moved deadline,
+            // or a crash after resume restores the pre-pause one.
+            j.plan = Some(plan);
+        }
         vec![
             Effect::PersistJournal,
             Effect::RearmTimer {
@@ -329,32 +360,55 @@ impl Core {
         let Some(plan) = self.plan else { return vec![] };
         match self.state {
             State::Armed => {
-                let grace = plan.action.local_grace_ms();
-                if grace > 0 {
-                    self.state = State::Grace;
-                    if let Some(j) = &mut self.journal {
-                        j.phase = Phase::Grace;
-                        j.deadline = clock.wall_ms() + grace;
-                    }
-                    let grace_deadline = clock.wall_ms() + grace;
-                    vec![
-                        Effect::PersistJournal,
-                        Effect::RearmTimer {
-                            deadline_ms: grace_deadline,
-                            is_wall: true,
-                        },
-                    ]
-                } else {
-                    self.execute_now(plan)
+                if plan.signed_remaining_ms(clock) > 0 {
+                    return vec![];
                 }
-                // Grace/Paused fall through to the no-op arms below.
+                self.start_trigger(clock, plan)
             }
             State::Grace => {
-                // Grace fires the action — point of no return.
+                // Grace fires the action — point of no return — but only
+                // once the grace deadline stored in the journal has passed.
+                if self
+                    .journal
+                    .as_ref()
+                    .is_some_and(|j| clock.wall_ms() < j.deadline)
+                {
+                    return vec![];
+                }
                 self.execute_now(plan)
             }
             // Idempotency: re-signals, stale events, paused state.
             State::Paused | State::Executing | State::Idle | State::Missed => vec![],
+        }
+    }
+
+    fn media_ended(&mut self, clock: &impl Clock) -> Vec<Effect> {
+        let Some(plan) = self.plan else { return vec![] };
+        if plan.media_end && self.state == State::Armed {
+            self.start_trigger(clock, plan)
+        } else {
+            vec![]
+        }
+    }
+
+    fn start_trigger(&mut self, clock: &impl Clock, plan: Plan) -> Vec<Effect> {
+        let grace = plan.action.local_grace_ms();
+        if grace > 0 {
+            self.state = State::Grace;
+            let grace_deadline = clock.wall_ms() + grace;
+            if let Some(j) = &mut self.journal {
+                j.phase = Phase::Grace;
+                j.deadline = grace_deadline;
+            }
+            vec![
+                Effect::PersistJournal,
+                Effect::RearmTimer {
+                    deadline_ms: grace_deadline,
+                    is_wall: true,
+                },
+            ]
+        } else {
+            self.execute_now(plan)
         }
     }
 
@@ -376,13 +430,28 @@ impl Core {
     }
 
     fn suspend_begin(&mut self) -> Vec<Effect> {
-        // Grace + suspend: machine sleeps during the final warning, goal
-        // already met on wake — never fire into the user's face.
-        if self.state == State::Grace {
-            self.miss_the_plan(MissedCause::SuspendedPastDeadline);
-            vec![Effect::PersistJournal, Effect::StopTimer]
-        } else {
-            vec![]
+        match self.state {
+            // Grace + suspend: machine sleeps during the final warning, goal
+            // already met on wake — never fire into the user's face.
+            State::Grace => {
+                self.miss_the_plan(MissedCause::SuspendedPastDeadline);
+                vec![Effect::PersistJournal, Effect::StopTimer]
+            }
+            // SetSuspendState's suspend is the confirmation for sleep and
+            // hibernate; whether the call blocks until resume or returns
+            // early, this is the moment we know the action happened.
+            State::Executing
+                if matches!(
+                    self.plan.map(|p| p.action),
+                    Some(Action::Sleep | Action::Hibernate)
+                ) =>
+            {
+                self.state = State::Idle;
+                self.plan = None;
+                self.journal = Some(Journal::clean(self.journal.as_ref()));
+                vec![Effect::PersistJournal]
+            }
+            _ => vec![],
         }
     }
 
@@ -501,12 +570,65 @@ impl Core {
         }
     }
 
+    fn extend(&mut self, _clock: &impl Clock, add_ms: i64) -> Vec<Effect> {
+        if add_ms <= 0 {
+            return vec![];
+        }
+        match self.state {
+            State::Armed => {
+                let Some(plan) = &mut self.plan else {
+                    return vec![];
+                };
+                let (deadline, is_wall) = match &mut plan.kind {
+                    Kind::At { epoch_ms } => {
+                        *epoch_ms = epoch_ms.saturating_add(add_ms);
+                        (*epoch_ms, true)
+                    }
+                    Kind::After { mono_deadline_ms } => {
+                        *mono_deadline_ms = mono_deadline_ms.saturating_add(add_ms);
+                        (*mono_deadline_ms, false)
+                    }
+                };
+                plan.total_ms = plan.total_ms.saturating_add(add_ms);
+                if let Some(j) = &mut self.journal {
+                    j.deadline = deadline;
+                    j.plan = Some(*plan);
+                }
+                vec![
+                    Effect::PersistJournal,
+                    Effect::RearmTimer {
+                        deadline_ms: deadline,
+                        is_wall,
+                    },
+                ]
+            }
+            State::Paused => {
+                let Some(plan) = &mut self.plan else {
+                    return vec![];
+                };
+                let Some(left) = self.paused_left_ms else {
+                    return vec![];
+                };
+                let new_left = left.saturating_add(add_ms);
+                self.paused_left_ms = Some(new_left);
+                plan.total_ms = plan.total_ms.saturating_add(add_ms);
+                if let Some(j) = &mut self.journal {
+                    j.phase = Phase::PausedLeft {
+                        remaining_ms: new_left,
+                    };
+                    j.plan = Some(*plan);
+                }
+                vec![Effect::PersistJournal]
+            }
+            _ => vec![],
+        }
+    }
+
     fn miss_the_plan(&mut self, cause: MissedCause) {
         self.state = State::Missed;
         self.missed_cause = Some(cause);
-        self.plan = self.plan.take();
-        // Keep the journal (consumed=false, phase Armed) so the prompt can
-        // offer "run now"; acked-ness is tracked by the shell rewriting it.
+        // Keep the plan and journal (consumed=false, phase Armed) so the
+        // prompt can name/offer "run now"; acked-ness is shell-driven.
     }
 
     fn launch_reconcile(&mut self, clock: &impl Clock, journal: Journal) -> Vec<Effect> {
@@ -521,25 +643,58 @@ impl Core {
                     self.journal = Some(Journal::clean(Some(&journal)));
                     return vec![Effect::PersistJournal];
                 };
+                // Unbiased uptime only grows within a boot and resets to
+                // zero on a reboot. If the clock reads *earlier* than
+                // when this journal was written, the PC rebooted and the
+                // After deadline is a foreign number, not a countdown.
+                let same_boot = match (plan.kind, journal.uptime_at_write_ms) {
+                    (Kind::After { .. }, Some(written_at)) => clock.mono_ms() >= written_at,
+                    (Kind::After { .. }, None) => false,
+                    (Kind::At { .. }, _) => true,
+                };
+                if !same_boot {
+                    self.plan = Some(plan);
+                    self.miss_the_plan(MissedCause::LeftoverFromCrash);
+                    self.journal = Some(journal);
+                    return vec![Effect::PersistJournal, Effect::NotifyPlanMissed];
+                }
                 let now = match plan.kind {
                     Kind::At { .. } => clock.wall_ms(),
                     Kind::After { .. } => clock.mono_ms(),
                 };
+                // A paused timer owes nothing on a clock: it comes back
+                // paused with its recorded time left, however long the
+                // app was dead. Only running waits compare deadlines.
+                if let Phase::PausedLeft { remaining_ms } = journal.phase {
+                    self.plan = Some(plan);
+                    self.state = State::Paused;
+                    self.paused_left_ms = Some(remaining_ms);
+                    self.journal = Some(journal);
+                    return vec![Effect::PersistJournal];
+                }
                 if now < journal.deadline {
                     // Still in the future: resume the wait exactly where
-                    // it was. This is the Fast-Startup-safe path.
+                    // it was. This is the Fast-Startup-safe path. A grace
+                    // period resumes as a grace period, so the final
+                    // warning and its Cancel stay honest.
+                    let deadline = journal.deadline;
+                    let is_wall = matches!(journal.phase, Phase::Grace)
+                        || matches!(plan.kind, Kind::At { .. });
+                    self.state = match journal.phase {
+                        Phase::Grace => State::Grace,
+                        _ => State::Armed,
+                    };
                     self.plan = Some(plan);
-                    self.state = State::Armed;
                     self.journal = Some(journal);
-                    let is_wall = matches!(plan.kind, Kind::At { .. });
                     vec![
                         Effect::PersistJournal,
                         Effect::RearmTimer {
-                            deadline_ms: journal.deadline,
+                            deadline_ms: deadline,
                             is_wall,
                         },
                     ]
                 } else {
+                    self.plan = Some(plan);
                     self.miss_the_plan(MissedCause::LeftoverFromCrash);
                     self.journal = Some(journal);
                     vec![Effect::PersistJournal, Effect::NotifyPlanMissed]
@@ -568,9 +723,7 @@ impl Core {
             return vec![];
         }
         let Some(plan) = self.plan else { return vec![] };
-        let fx = self.execute_now(plan);
-        self.plan = None;
-        fx
+        self.execute_now(plan)
     }
 }
 

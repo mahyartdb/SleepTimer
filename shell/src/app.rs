@@ -45,6 +45,8 @@ pub enum Mode {
 
 /// Hard cap for the media-end trigger: it always terminates.
 const MEDIA_CAP_MS: i64 = 6 * 3600 * 1000;
+/// How long audio (or paused media) must stay quiet to count as ended.
+const MEDIA_QUIET_MS: i64 = 90_000;
 
 #[derive(Clone)]
 enum Modal {
@@ -60,9 +62,12 @@ pub struct SleepTimerApp {
     core: Core,
     settings: Settings,
     timer: std::sync::Arc<TimerShared>,
-    events_rx: std::sync::mpsc::Receiver<Event>,
+    events_rx: std::sync::mpsc::Receiver<Queued>,
     events_tx: std::sync::Arc<PokeChannel>,
-    media_watch: Option<std::thread::JoinHandle<()>>,
+    media_watch: Option<sleep_timer_platform::media::MediaWatch>,
+    media_watch_gen: u64,
+    media_watch_deadline: i64,
+    keep_awake_held: bool,
     ui_rx: std::sync::mpsc::Receiver<UiCmd>,
     /// Sleep-refusal watchdog: when set, we expect PBT_APMSUSPEND by then.
     suspend_expected_by: Option<std::time::Instant>,
@@ -107,12 +112,12 @@ impl SleepTimerApp {
         let poke = std::sync::Arc::new(tx);
         sleep_timer_platform::timer_thread::spawn(std::sync::Arc::clone(&timer), WinClock, {
             let poke = std::sync::Arc::clone(&poke);
-            move |event| poke.send(event)
+            move |event| poke.send(Queued::Core(event))
         });
         sleep_timer_platform::power_events::spawn(
             {
                 let poke = std::sync::Arc::clone(&poke);
-                move |event| poke.send(event)
+                move |event| poke.send(Queued::Core(event))
             },
             ui_tx.clone(),
         );
@@ -138,6 +143,7 @@ impl SleepTimerApp {
         }
 
         let mut core = Core::new();
+        let mut startup_effects = Vec::new();
 
         // Launch reconcile: the journal decides what we owe the user.
         if let Some(journal) = persistence::load_journal() {
@@ -145,24 +151,13 @@ impl SleepTimerApp {
                 "reconcile",
                 &format!("phase={:?} deadline={}", journal.phase, journal.deadline),
             );
-            apply(
-                &mut core,
-                &timer,
-                &cc.egui_ctx,
-                &mut Vec::new(),
-                WinClock,
-                Event::LaunchReconcile(journal),
-            );
+            startup_effects.extend(core.handle(&WinClock, Event::LaunchReconcile(journal)));
         } else {
             // No journal file: write a clean one so state is explicit.
-            apply(
-                &mut core,
-                &timer,
-                &cc.egui_ctx,
-                &mut Vec::new(),
-                WinClock,
+            startup_effects.extend(core.handle(
+                &WinClock,
                 Event::LaunchReconcile(sleep_timer_core::Journal::clean(None)),
-            );
+            ));
         }
 
         let tray = Tray::new();
@@ -202,6 +197,9 @@ impl SleepTimerApp {
             events_rx: rx,
             events_tx: poke,
             media_watch: None,
+            media_watch_gen: 0,
+            media_watch_deadline: 0,
+            keep_awake_held: false,
             ui_rx,
             suspend_expected_by: None,
         };
@@ -215,6 +213,7 @@ impl SleepTimerApp {
         let plus = chrono_like_plus_minutes(60);
         app.sched_hour = format!("{:02}", plus.0);
         app.sched_min = format!("{:02}", plus.1);
+        app.run_effects(&mut startup_effects);
         app
     }
 
@@ -222,15 +221,7 @@ impl SleepTimerApp {
 
     fn send(&mut self, event: Event) {
         let clock = WinClock;
-        let mut effects = Vec::new();
-        apply(
-            &mut self.core,
-            &self.timer,
-            &self.ctx,
-            &mut effects,
-            clock,
-            event,
-        );
+        let mut effects = self.core.handle(&clock, event);
         self.run_effects(&mut effects);
     }
 
@@ -287,6 +278,64 @@ impl SleepTimerApp {
         if let Some(tray) = &self.tray {
             tray.set_active(self.core.state().is_busy());
         }
+        self.sync_runtime();
+    }
+
+    fn sync_runtime(&mut self) {
+        self.sync_keep_awake();
+        self.sync_media_watch();
+    }
+
+    fn release_keep_awake(&mut self) {
+        if self.keep_awake_held {
+            sleep_timer_platform::power::keep_awake(false);
+            self.keep_awake_held = false;
+        }
+    }
+
+    fn sync_keep_awake(&mut self) {
+        let want = self.settings.prevent_sleep_while_waiting
+            && matches!(
+                self.core.state(),
+                State::Armed | State::Paused | State::Grace
+            );
+        if want && !self.keep_awake_held {
+            sleep_timer_platform::power::keep_awake(true);
+            self.keep_awake_held = true;
+        } else if !want {
+            self.release_keep_awake();
+        }
+    }
+
+    fn sync_media_watch(&mut self) {
+        let wanted = match (self.core.state(), self.core.plan()) {
+            (State::Armed, Some(plan)) if plan.media_end => Some(plan.deadline_of()),
+            _ => None,
+        };
+        let Some(deadline) = wanted else {
+            self.kill_media_watch();
+            return;
+        };
+        if self.media_watch.is_some() && self.media_watch_deadline == deadline {
+            return;
+        }
+        self.kill_media_watch();
+        let remaining = self
+            .core
+            .plan()
+            .map(|p| p.remaining_ms(&WinClock))
+            .unwrap_or(0);
+        if remaining <= 0 {
+            return;
+        }
+        self.media_watch_gen = self.media_watch_gen.wrapping_add(1);
+        let generation = self.media_watch_gen;
+        let tx = self.events_tx.clone();
+        let emit = move |_event: Event| tx.send(Queued::Media(generation));
+        self.media_watch_deadline = deadline;
+        self.media_watch =
+            Some(sleep_timer_platform::media::spawn(remaining, MEDIA_QUIET_MS, emit));
+        audit::log("media_watch_started", &format!("cap_ms={remaining}"));
     }
 
     fn execute(&mut self, action: Action) {
@@ -297,9 +346,9 @@ impl SleepTimerApp {
         // The fade did its job — leave the volume low (the machine is
         // about to sleep) and drop the state.
         self.fade = None;
-        // Keep-awake is per-thread; the timer thread holds it. Release on
-        // the main thread before the machine suspends.
-        sleep_timer_platform::power::keep_awake(false);
+        // Keep-awake is per-thread on this UI thread; release before the
+        // machine suspends.
+        self.release_keep_awake();
         match sleep_timer_platform::power::execute(action, self.settings.force_close_apps) {
             Ok(()) => match action {
                 Action::Shutdown | Action::Restart => {
@@ -377,8 +426,7 @@ impl SleepTimerApp {
             Mode::Countdown => match self.duration_input() {
                 Ok(total_ms) => {
                     let clock = WinClock;
-                    let deadline = clock.mono_ms() + total_ms;
-                    Plan::after(deadline, action)
+                    Plan::after(clock.mono_ms(), total_ms, action)
                 }
                 Err(message) => {
                     self.show_alert("Invalid time", &message);
@@ -397,7 +445,7 @@ impl SleepTimerApp {
                 // cap bounds the wait. The plan's unbiased deadline is the
                 // cap; the watcher fires earlier when the track ends.
                 let clock = WinClock;
-                Plan::after(clock.mono_ms() + MEDIA_CAP_MS, action)
+                Plan::after(clock.mono_ms(), MEDIA_CAP_MS, action).with_media_end()
             }
         }
         .with_policy(self.missed_policy_for());
@@ -452,17 +500,6 @@ impl SleepTimerApp {
         self.save_inputs();
         self.send(Event::Arm(plan));
         self.status = "Running".to_owned();
-        if self.settings.prevent_sleep_while_waiting {
-            sleep_timer_platform::power::keep_awake(true);
-        }
-        // Media-end watcher: fires TimerFired early when the track ends.
-        if self.mode == Mode::MediaEnd {
-            let tx = self.events_tx.clone();
-            let emit = move |event| tx.send(event);
-            if let Some(handle) = sleep_timer_platform::media::spawn(6 * 3600, 90, emit) {
-                self.media_watch = Some(handle);
-            }
-        }
         audit::log(
             "armed",
             &format!("{:?}", self.core.plan().map(|p| p.action)),
@@ -485,6 +522,10 @@ impl SleepTimerApp {
                 audit::log("os_abort", "");
                 self.os_grace_until = None;
                 self.status = "Cancelled · PC will stay on".to_owned();
+                // The core is stuck in Executing (the OS call already
+                // ran and Cancel is a no-op there); only Executed can
+                // release it so new timers can be armed.
+                self.send(Event::Executed);
             } else {
                 self.status = "Could not abort — action may already be running".to_owned();
             }
@@ -507,10 +548,12 @@ impl SleepTimerApp {
         }
     }
 
-    /// Stop the media-end watcher (it emits into the queue; the core is
-    /// Idle by then, so a stray TimerFired is a harmless no-op).
+    /// Stop the media-end watcher; bumping the generation makes any event
+    /// already queued from it a no-op.
     fn kill_media_watch(&mut self) {
         if self.media_watch.take().is_some() {
+            self.media_watch_gen = self.media_watch_gen.wrapping_add(1);
+            self.media_watch_deadline = 0;
             audit::log("media_watch_stopped", "");
         }
     }
@@ -524,25 +567,8 @@ impl SleepTimerApp {
     }
 
     fn extend_five(&mut self) {
-        if let Some(plan) = self.core.plan().copied()
-            && self.core.state() == State::Armed
-        {
-            let _clock = WinClock;
-            let new_deadline = match plan.kind {
-                Kind::At { epoch_ms } => Kind::At {
-                    epoch_ms: epoch_ms + 300_000,
-                },
-                Kind::After { mono_deadline_ms } => Kind::After {
-                    mono_deadline_ms: mono_deadline_ms + 300_000,
-                },
-            };
-            let extended = Plan {
-                kind: new_deadline,
-                action: plan.action,
-                missed_policy: plan.missed_policy,
-                total_ms: plan.total_ms + 300_000,
-            };
-            self.send(Event::Arm(extended));
+        if self.core.state() == State::Armed || self.core.state() == State::Paused {
+            self.send(Event::Extend(300_000));
             self.beeped_for = i64::MAX;
             // Extending moved the deadline out: undo the fade so the user
             // hears their content again; a new fade starts in the new
@@ -562,7 +588,7 @@ impl SleepTimerApp {
     fn quit(&mut self, ctx: &egui::Context) {
         self.quitting = true;
         self.save_inputs();
-        sleep_timer_platform::power::keep_awake(false);
+        self.release_keep_awake();
         self.send(Event::SessionEnding);
         audit::log("quit", "");
         // The pipe-server thread sits in a blocking ConnectNamedPipe and
@@ -1113,12 +1139,35 @@ impl SleepTimerApp {
             && std::time::Instant::now() >= until
         {
             self.os_grace_until = None;
+            // The core is still Executing (the OS call ran, the OS grace
+            // window is over). Release it so new timers can be armed —
+            // the machine powered off if the shutdown went through; a
+            // machine still here means Windows withheld it.
+            self.send(Event::Executed);
             self.update_idle_status();
         }
 
         // Toast Abort clicked: same path as the in-app Cancel.
         if GRACE_ABORT.swap(false, std::sync::atomic::Ordering::SeqCst) {
             self.cancel();
+        }
+
+        // Battery guard: swap an armed Sleep to Hibernate once the battery
+        // drops below the threshold on battery power.
+        if self.core.state() == State::Armed
+            && self.settings.battery_hibernate_below > 0
+            && self.core.plan().is_some_and(|p| p.action == Action::Sleep)
+            && let Some(battery) = sleep_timer_platform::power::battery_state()
+            && !battery.on_ac
+            && battery.percent <= self.settings.battery_hibernate_below
+        {
+            audit::log(
+                "battery_guard",
+                &format!("sleep→hibernate at {}%", battery.percent),
+            );
+            self.send(Event::BatteryLow {
+                percent: battery.percent,
+            });
         }
 
         // Beep schedule while armed.
@@ -1152,27 +1201,23 @@ impl SleepTimerApp {
         }
 
         let mut events = Vec::new();
-        while let Ok(event) = self.events_rx.try_recv() {
-            events.push(event);
-        }
-        if !events.is_empty() {
-            let mut effects = Vec::new();
-            for event in events {
-                // Any suspend arriving after SetSuspendState = the machine
-                // actually went down; stand down the watchdog.
-                if matches!(event, Event::SuspendBegin) {
-                    self.suspend_expected_by = None;
+        while let Ok(queued) = self.events_rx.try_recv() {
+            match queued {
+                Queued::Core(event) => events.push(event),
+                Queued::Media(generation) => {
+                    if generation == self.media_watch_gen && self.media_watch.is_some() {
+                        events.push(Event::MediaEnded);
+                    }
                 }
-                apply(
-                    &mut self.core,
-                    &self.timer,
-                    &self.ctx,
-                    &mut effects,
-                    WinClock,
-                    event,
-                );
             }
-            self.run_effects(&mut effects);
+        }
+        for event in events {
+            // Any suspend arriving after SetSuspendState = the machine
+            // actually went down; stand down the watchdog.
+            if matches!(event, Event::SuspendBegin) {
+                self.suspend_expected_by = None;
+            }
+            self.send(event);
         }
 
         // Sleep-refusal watchdog: SetSuspendState "succeeded" but no
@@ -1189,8 +1234,42 @@ impl SleepTimerApp {
 
         let busy = self.core.state().is_busy() || self.os_grace_until.is_some();
         if busy {
-            ctx.request_repaint_after(Duration::from_millis(200));
+            ctx.request_repaint_after(self.repaint_delay());
         }
+    }
+
+    fn repaint_delay(&self) -> Duration {
+        let mut delay_ms = 1000u64;
+        let clock = WinClock;
+        if let Some(until) = self.os_grace_until {
+            let left = until
+                .saturating_duration_since(std::time::Instant::now())
+                .as_millis() as i64;
+            delay_ms = delay_ms.min(second_boundary_delay_ms(left));
+        }
+        match self.core.state() {
+            State::Armed => {
+                if let Some(plan) = self.core.plan() {
+                    delay_ms = delay_ms.min(second_boundary_delay_ms(plan.remaining_ms(&clock)));
+                }
+            }
+            State::Grace => {
+                if let Some(journal) = self.core.journal() {
+                    delay_ms =
+                        delay_ms.min(second_boundary_delay_ms(journal.deadline - clock.wall_ms()));
+                }
+            }
+            _ => {}
+        }
+        let now = std::time::Instant::now();
+        for deadline in [self.suspend_expected_by, self.os_grace_until]
+            .into_iter()
+            .flatten()
+        {
+            let left = deadline.saturating_duration_since(now).as_millis() as u64;
+            delay_ms = delay_ms.min(left.max(1));
+        }
+        Duration::from_millis(delay_ms.max(1))
     }
 
     /// One human-originated command, from any input surface. Returns true
@@ -1308,11 +1387,7 @@ impl SleepTimerApp {
                     egui::WindowLevel::Normal
                 },
             ));
-            if self.settings.prevent_sleep_while_waiting && self.core.state().is_busy() {
-                sleep_timer_platform::power::keep_awake(true);
-            } else if !self.settings.prevent_sleep_while_waiting {
-                sleep_timer_platform::power::keep_awake(false);
-            }
+            self.sync_keep_awake();
             persistence::save_settings(&self.settings);
         }
         if close || response.should_close() {
@@ -1465,51 +1540,29 @@ struct Hero {
     sub_color: Color32,
 }
 
+enum Queued {
+    Core(Event),
+    /// Media watcher finished; the generation identifies which watch.
+    Media(u64),
+}
+
 /// Event channel whose senders poke an egui repaint after each send, so
 /// core events wake an idle app (no update pass runs without a repaint).
 struct PokeChannel {
-    sender: std::sync::mpsc::Sender<Event>,
+    sender: std::sync::mpsc::Sender<Queued>,
     ctx: egui::Context,
 }
 
 impl PokeChannel {
-    fn send(&self, event: Event) {
-        let _ = self.sender.send(event);
+    fn send(&self, queued: Queued) {
+        let _ = self.sender.send(queued);
         self.ctx.request_repaint();
     }
 }
 
-fn poke_channel(ctx: egui::Context) -> (PokeChannel, std::sync::mpsc::Receiver<Event>) {
-    let (tx, rx) = std::sync::mpsc::channel::<Event>();
+fn poke_channel(ctx: egui::Context) -> (PokeChannel, std::sync::mpsc::Receiver<Queued>) {
+    let (tx, rx) = std::sync::mpsc::channel::<Queued>();
     (PokeChannel { sender: tx, ctx }, rx)
-}
-
-/// Apply one event through the core, running any effects the caller hasn't
-/// set up yet (used at construction time before the app struct exists).
-fn apply(
-    core: &mut Core,
-    timer: &std::sync::Arc<TimerShared>,
-    _ctx: &egui::Context,
-    effects: &mut Vec<Effect>,
-    clock: WinClock,
-    event: Event,
-) {
-    effects.extend(core.handle(&clock, event));
-    for effect in effects.iter() {
-        match effect {
-            Effect::PersistJournal => {
-                if let Some(j) = core.journal() {
-                    persistence::save_journal(j);
-                }
-            }
-            Effect::RearmTimer {
-                deadline_ms,
-                is_wall,
-            } => timer.arm(*deadline_ms, *is_wall),
-            Effect::StopTimer => timer.disarm(),
-            _ => {}
-        }
-    }
 }
 
 // -- widgets ---------------------------------------------------------------
@@ -1641,7 +1694,7 @@ impl eframe::App for SleepTimerApp {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.save_inputs();
-        sleep_timer_platform::power::keep_awake(false);
+        self.release_keep_awake();
         audit::log("exit", "");
     }
 }
@@ -1903,6 +1956,17 @@ fn when_label(target_epoch_ms: i64, now_epoch_ms: i64) -> String {
     }
 }
 
+/// Delay until just past the next whole-second change of a countdown, so
+/// second-granularity beeps and title updates are never skipped, capped at 1s.
+fn second_boundary_delay_ms(remaining_ms: i64) -> u64 {
+    if remaining_ms <= 0 {
+        return 10;
+    }
+    let rem = (remaining_ms % 1000) as u64;
+    let to_boundary = if rem == 0 { 1000 } else { rem };
+    (to_boundary + 10).clamp(1, 1000)
+}
+
 pub fn format_hms(seconds: i64) -> String {
     let s = seconds.max(0);
     format!("{:02}:{:02}:{:02}", s / 3600, (s % 3600) / 60, s % 60)
@@ -1926,5 +1990,19 @@ pub fn format_compact(seconds: i64) -> String {
         }
     } else {
         format!("{sec}s")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::second_boundary_delay_ms;
+
+    #[test]
+    fn repaint_delay_straddles_second_boundaries_and_stays_under_one_second() {
+        assert_eq!(second_boundary_delay_ms(60_500), 510);
+        assert_eq!(second_boundary_delay_ms(60_001), 11);
+        assert_eq!(second_boundary_delay_ms(60_000), 1000);
+        assert_eq!(second_boundary_delay_ms(999), 1000);
+        assert_eq!(second_boundary_delay_ms(0), 10);
     }
 }

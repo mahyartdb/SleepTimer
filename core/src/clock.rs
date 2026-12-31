@@ -26,6 +26,11 @@ impl TestClock {
         }
     }
 
+    /// A reboot: unbiased uptime restarts from zero, wall time keeps going.
+    pub fn reboot(&mut self, uptime_ms: i64) {
+        self.mono = uptime_ms;
+    }
+
     pub fn advance(&mut self, ms: i64) {
         self.wall += ms;
         self.mono += ms;

@@ -4,10 +4,11 @@
 //! fires. Audio-idle fallback when no SMTC data exists, and a hard cap so
 //! the trigger always terminates.
 
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
-use sleep_timer_core::Event;
+use sleep_timer_core::{Clock, Event};
 use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSession, GlobalSystemMediaTransportControlsSessionManager,
     GlobalSystemMediaTransportControlsSessionPlaybackStatus,
@@ -15,7 +16,9 @@ use windows::Media::Control::{
 use windows_future::AsyncOperationCompletedHandler;
 
 use crate::clock::WinClock;
-use sleep_timer_core::Clock;
+
+/// Normalized peak above which the render endpoint counts as playing audio.
+const AUDIO_ACTIVE_THRESHOLD: f32 = 0.001;
 
 /// How the detector decides the moment has come.
 #[derive(Clone, Copy, Debug)]
@@ -26,66 +29,76 @@ pub enum MediaTrigger {
     AudioIdle,
 }
 
-struct WatchState {
-    /// Last known "still playing" observation (epoch ms).
-    last_activity_ms: i64,
+/// Handle to a running watcher. Dropping it stops the thread.
+pub struct MediaWatch {
+    stop: Arc<AtomicBool>,
+    _thread: std::thread::JoinHandle<()>,
 }
 
-/// Spawn the media watcher. Emits `Event::TimerFired` once, when the
-/// trigger condition is met. `cap_secs` bounds the whole watch (the
-/// trigger never outlives a sane maximum), `quiet_secs` is the audio-idle
-/// window. Returns immediately; polling happens on the thread.
+impl Drop for MediaWatch {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SessionState {
+    Ended,
+    Playing,
+    Idle,
+}
+
+/// Spawn the media watcher. Emits `Event::MediaEnded` once, when the
+/// trigger condition is met. `cap_ms` bounds the whole watch in unbiased
+/// uptime (matching the plan's cap), `quiet_ms` is the audio-idle window.
 pub fn spawn(
-    cap_secs: u32,
-    quiet_secs: u32,
+    cap_ms: i64,
+    quiet_ms: i64,
     emit: impl Fn(Event) + Send + 'static,
-) -> Option<std::thread::JoinHandle<()>> {
-    let deadline = WinClock.wall_ms() + (cap_secs as i64) * 1000;
+) -> MediaWatch {
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop2 = Arc::clone(&stop);
+    let thread = std::thread::spawn(move || {
+        crate::audio::ensure_com();
+        let started = WinClock.mono_ms();
+        let deadline = started + cap_ms;
+        let manager = request_manager_blocking();
+        let mut last_active_ms = started;
 
-    Some(std::thread::spawn(move || {
-        let manager = match request_manager_blocking() {
-            Some(m) => m,
-            None => {
-                // SMTC unavailable (service dead, pre-1809): fall back to
-                // audio-idle only.
-                audio_idle_watch(deadline, quiet_secs, &emit);
-                return;
-            }
-        };
-        let state = Arc::new(Mutex::new(WatchState {
-            last_activity_ms: WinClock.wall_ms(),
-        }));
-
-        // Track the active session's timeline end. SMTC timelines are
-        // flaky: re-read them every second instead of trusting events.
         loop {
-            let now = WinClock.wall_ms();
+            if stop2.load(Ordering::SeqCst) {
+                return;
+            }
+            let now = WinClock.mono_ms();
             if now >= deadline {
-                emit(Event::TimerFired);
+                emit(Event::MediaEnded);
                 return;
             }
 
-            if let Some(ended) = session_ended(&manager) {
-                if ended {
-                    emit(Event::TimerFired);
+            let audio_active = audio_is_active(crate::audio::master_peak());
+            match smtc_state(manager.as_ref()) {
+                SessionState::Ended if !audio_active => {
+                    emit(Event::MediaEnded);
                     return;
                 }
-                state.lock().map(|mut s| s.last_activity_ms = now).ok();
-            }
-
-            // Fallback: no SMTC session at all (or nothing playing) for
-            // quiet_secs — the user's audio finished without SMTC data.
-            if session_count(&manager) == 0
-                && now - state.lock().map(|s| s.last_activity_ms).unwrap_or(now)
-                    > (quiet_secs as i64) * 1000
-            {
-                emit(Event::TimerFired);
-                return;
+                SessionState::Ended | SessionState::Playing => last_active_ms = now,
+                SessionState::Idle => {
+                    if audio_active {
+                        last_active_ms = now;
+                    } else if now - last_active_ms >= quiet_ms {
+                        emit(Event::MediaEnded);
+                        return;
+                    }
+                }
             }
 
             std::thread::sleep(Duration::from_millis(1000));
         }
-    }))
+    });
+    MediaWatch {
+        stop,
+        _thread: thread,
+    }
 }
 
 /// Blocking RequestAsync via SetCompleted + channel (windows-future 0.3
@@ -105,30 +118,44 @@ fn request_manager_blocking() -> Option<GlobalSystemMediaTransportControlsSessio
     op.GetResults().ok()
 }
 
-/// True when the current SMTC session reports the track has ended:
-/// either playback stopped outright, or position reached EndTime while
-/// it was last playing. None = no usable session.
-fn session_ended(manager: &GlobalSystemMediaTransportControlsSessionManager) -> Option<bool> {
-    let sessions = manager.GetSessions().ok()?;
-    let best = strongest_session(&sessions)?;
-    let status = best.GetPlaybackInfo().ok()?.PlaybackStatus().ok()?;
-    let timeline = best.GetTimelineProperties().ok()?;
-    let end = timeline.EndTime().ok()?.Duration;
-    let pos = timeline.Position().ok()?.Duration;
-    if status == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Stopped {
-        return Some(true);
+fn smtc_state(manager: Option<&GlobalSystemMediaTransportControlsSessionManager>) -> SessionState {
+    let Some(manager) = manager else {
+        return SessionState::Idle;
+    };
+    let Ok(sessions) = manager.GetSessions() else {
+        return SessionState::Idle;
+    };
+    let Some(best) = strongest_session(&sessions) else {
+        return SessionState::Idle;
+    };
+    let status = best
+        .GetPlaybackInfo()
+        .ok()
+        .and_then(|info| info.PlaybackStatus().ok());
+    match status {
+        Some(GlobalSystemMediaTransportControlsSessionPlaybackStatus::Stopped) => {
+            SessionState::Ended
+        }
+        Some(GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing) => {
+            let timeline = best.GetTimelineProperties().ok();
+            let end = timeline
+                .as_ref()
+                .and_then(|t| t.EndTime().ok())
+                .map(|d| d.Duration)
+                .unwrap_or(0);
+            let pos = timeline
+                .as_ref()
+                .and_then(|t| t.Position().ok())
+                .map(|d| d.Duration)
+                .unwrap_or(0);
+            if end > 0 && pos >= end {
+                SessionState::Ended
+            } else {
+                SessionState::Playing
+            }
+        }
+        _ => SessionState::Idle,
     }
-    if end > 0 && pos >= end {
-        return Some(true);
-    }
-    Some(false)
-}
-
-fn session_count(manager: &GlobalSystemMediaTransportControlsSessionManager) -> usize {
-    manager
-        .GetSessions()
-        .map(|s| s.Size().unwrap_or(0) as usize)
-        .unwrap_or(0)
 }
 
 /// Prefer a session that is actively playing; else the first one.
@@ -153,17 +180,19 @@ fn strongest_session(
     first
 }
 
-/// Fallback when SMTC is unusable: wait until cap, then fire (the hard
-/// cap guarantees the timer terminates even if audio never goes quiet).
-fn audio_idle_watch(deadline_ms: i64, quiet_secs: u32, emit: &impl Fn(Event)) {
-    let started = WinClock.wall_ms();
-    let quiet_ms = (quiet_secs as i64) * 1000;
-    loop {
-        let now = WinClock.wall_ms();
-        if now >= deadline_ms || (now - started) >= quiet_ms.max(deadline_ms - started) {
-            emit(Event::TimerFired);
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(1000));
+fn audio_is_active(peak: Option<f32>) -> bool {
+    peak.is_some_and(|peak| peak > AUDIO_ACTIVE_THRESHOLD)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn silent_or_missing_meter_counts_as_idle() {
+        assert!(!audio_is_active(None));
+        assert!(!audio_is_active(Some(0.0)));
+        assert!(!audio_is_active(Some(0.0005)));
+        assert!(audio_is_active(Some(0.01)));
     }
 }
