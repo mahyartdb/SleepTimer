@@ -2,7 +2,7 @@
 
 Set a countdown or a clock time, then walk away. Sleep Timer shuts down, restarts, sleeps, hibernates, or locks your Windows PC when time is up — even if the app was closed, the machine slept, or the clock changed.
 
-**Version:** 3.0.0
+**Version:** 3.1.1
 **OS:** Windows 10 or 11
 **Language:** pure Rust (no Python, no interpreter, one 4.5 MB exe)
 
@@ -11,7 +11,7 @@ Set a countdown or a clock time, then walk away. Sleep Timer shuts down, restart
 **Windows** (one line, downloads + launches):
 
 ```powershell
-irm https://github.com/mahyartdb/SleepTimer/releases/download/v3.1.0/SleepTimer.exe -OutFile "$env:LOCALAPPDATA\SleepTimer\SleepTimer.exe"; Start-Process "$env:LOCALAPPDATA\SleepTimer\SleepTimer.exe"
+irm https://github.com/mahyartdb/SleepTimer/releases/download/v3.1.1/SleepTimer.exe -OutFile "$env:LOCALAPPDATA\SleepTimer\SleepTimer.exe"; Start-Process "$env:LOCALAPPDATA\SleepTimer\SleepTimer.exe"
 ```
 
 **From source on Windows:**
